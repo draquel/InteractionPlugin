@@ -1,4 +1,6 @@
 #include "Components/InteractableComponent.h"
+#include "Components/SceneComponent.h"
+#include "GameFramework/Actor.h"
 #include "Net/UnrealNetwork.h"
 
 UInteractableComponent::UInteractableComponent()
@@ -11,6 +13,44 @@ void UInteractableComponent::GetLifetimeReplicatedProps(TArray<FLifetimeProperty
 {
 	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
 	DOREPLIFETIME(UInteractableComponent, bIsEnabled);
+}
+
+void UInteractableComponent::SetPoint(USceneComponent* Component, FName Socket, FVector Offset)
+{
+	PointComponent = FComponentReference();
+	PointComponent.OverrideComponent = Component;
+	PointSocket = Socket;
+	PointOffset = Offset;
+}
+
+FVector UInteractableComponent::GetInteractionLocation() const
+{
+	AActor* Owner = GetOwner();
+	if (!Owner)
+	{
+		return FVector::ZeroVector;
+	}
+	// An empty component reference resolves to the owner's root, so ask it only when something is set in it.
+	const bool bHasComponent = PointComponent.OverrideComponent.IsValid() || !PointComponent.ComponentProperty.IsNone()
+		|| !PointComponent.PathToComponent.IsEmpty();
+	if (const USceneComponent* Component = bHasComponent ? Cast<USceneComponent>(PointComponent.GetComponent(Owner)) : nullptr)
+	{
+		return Component->GetSocketTransform(PointSocket).TransformPosition(PointOffset);
+	}
+	if (!PointOffset.IsZero())
+	{
+		return Owner->GetActorTransform().TransformPosition(PointOffset);
+	}
+	// Nothing set: what a player looks at is the middle of the thing, and an origin at a hinge or a base corner is not.
+	FBox Bounds(ForceInit);
+	return GetOwnerCollidingBounds(Bounds) ? Bounds.GetCenter() : Owner->GetActorLocation();
+}
+
+bool UInteractableComponent::GetOwnerCollidingBounds(FBox& OutBounds) const
+{
+	const AActor* Owner = GetOwner();
+	OutBounds = Owner ? Owner->GetComponentsBoundingBox(/*bNonColliding=*/false) : FBox(ForceInit);
+	return OutBounds.IsValid != 0;
 }
 
 TArray<FInteractionOption> UInteractableComponent::GetInteractionOptions(AActor* Interactor) const

@@ -3,6 +3,7 @@
 #include "Components/InteractionComponent.h"
 #include "Engine/Engine.h"
 #include "Engine/World.h"
+#include "InteractionTestHelpers.h"
 #include "Tags/CGFGameplayTags.h"
 #include "Testing/CGFTestGameInstance.h"
 #include "Types/CGFInteractionTypes.h"
@@ -18,24 +19,7 @@
 // ---------------------------------------------------------------------------
 namespace InteractionChanneledTestHelpers
 {
-	/** An actor with a root at Location, and the component T registered on it. */
-	template <typename T>
-	T* SpawnWith(UWorld* World, const FVector& Location, bool bRemote, AActor*& OutActor)
-	{
-		AActor* Actor = World->SpawnActor<AActor>(Location, FRotator::ZeroRotator);
-		USceneComponent* Root = NewObject<USceneComponent>(Actor, TEXT("Root"));
-		Actor->SetRootComponent(Root);
-		Root->RegisterComponent();
-		Actor->SetActorLocation(Location);
-		if (bRemote)
-		{
-			Actor->SetRole(ROLE_AutonomousProxy);
-		}
-		T* Component = NewObject<T>(Actor);
-		Component->RegisterComponent();
-		OutActor = Actor;
-		return Component;
-	}
+	using namespace InteractionTestHelpers;
 
 	void Tick(UInteractionComponent* Component, float Seconds)
 	{
@@ -58,21 +42,6 @@ namespace InteractionChanneledTestHelpers
 	{
 		return static_cast<int32>(Component->ChanneledState);
 	}
-
-	struct FWorldScope
-	{
-		UWorld* World = nullptr;
-		explicit FWorldScope(const TCHAR* Name)
-		{
-			World = UWorld::CreateWorld(EWorldType::Game, false, Name);
-			GEngine->CreateNewWorldContext(EWorldType::Game).SetCurrentWorld(World);
-		}
-		~FWorldScope()
-		{
-			GEngine->DestroyWorldContext(World);
-			World->DestroyWorld(false);
-		}
-	};
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FInteractionChanneledServerCompletesTest,
