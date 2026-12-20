@@ -1,7 +1,9 @@
 #include "Components/InteractionComponent.h"
 #include "InteractionPlugin.h"
+#include "InteractionDebug.h"
 #include "Components/InteractableComponent.h"
 #include "Detection/InteractionDetectionStrategy.h"
+#include "Engine/World.h"
 #include "GameFramework/PlayerController.h"
 #include "GameFramework/Pawn.h"
 #include "Camera/PlayerCameraManager.h"
@@ -96,77 +98,127 @@ void UInteractionComponent::TickComponent(float DeltaTime, ELevelTick TickType,
 // Detection
 // ===========================================================================
 
+void UInteractionComponent::RefreshDetection()
+{
+	// The server never detects for a player on another machine.
+	if (!IsRemotelyControlled())
+	{
+		TickDetection();
+	}
+}
+
 void UInteractionComponent::TickDetection()
 {
-	if (!DetectionStrategy || !GetOwner())
+	AActor* Owner = GetOwner();
+	if (!DetectionStrategy || !Owner)
 	{
 		return;
 	}
 
-	// 1. Detect candidates via strategy
-	TArray<AActor*> Candidates;
-	DetectionStrategy->DetectInteractables(GetOwner(), InteractionRange, Candidates);
+	// 1. The actors the strategy finds
+	TArray<AActor*> Actors;
+	DetectionStrategy->DetectInteractables(Owner, InteractionRange, Actors);
 
-	// 2. Filter to actors with enabled InteractableComponent
+	// 2. Their points in reach: enabled, allowing this interactor, within range of the owner, and seen
+	FVector ViewLocation;
+	FVector ViewDirection;
+	GetTargetingView(ViewLocation, ViewDirection);
+	const FVector OwnerLocation = Owner->GetActorLocation();
+
+#if !UE_BUILD_SHIPPING
+	const bool bDraw = InteractionDebug::IsDrawing();
+	TArray<InteractionDebug::FPointRecord> DebugPoints;
+#endif
+
 	NearbyInteractables.Reset();
-	for (AActor* Candidate : Candidates)
+	TArray<FInteractionCandidate> Candidates;
+	TInlineComponentArray<UInteractableComponent*> Points;
+	for (AActor* Actor : Actors)
 	{
-		UInteractableComponent* Interactable = GetInteractable(Candidate);
-		if (Interactable && Interactable->IsEnabled())
+		if (!IsValid(Actor))
 		{
-			FInteractionContext Context = MakeContext(Candidate, FGameplayTag());
-			if (Interactable->CanInteract(GetOwner(), Context))
+			continue;
+		}
+		Actor->GetComponents(Points);
+		for (UInteractableComponent* Point : Points)
+		{
+			const FVector Place = Point->GetInteractionLocation();
+			const float Distance = static_cast<float>(FVector::Dist(OwnerLocation, Place));
+			const float Angle = InteractionTargeting::AngleTo(ViewLocation, ViewDirection, Place);
+			const bool bWithinRange = Point->IsEnabled() && Distance <= InteractionRange
+				&& Point->CanInteract(Owner, MakeContext(Point, FGameplayTag()));
+			FVector BlockedAt = FVector::ZeroVector;
+			const bool bSeen = bWithinRange && TraceSight(Point, &BlockedAt);
+#if !UE_BUILD_SHIPPING
+			if (bDraw)
 			{
-				NearbyInteractables.Add(Candidate);
+				InteractionDebug::FPointRecord& Record = DebugPoints.AddDefaulted_GetRef();
+				Record.Point = Point;
+				Record.Place = Place;
+				Record.AngleDegrees = Angle;
+				Record.Distance = Distance;
+				Record.bWithinRange = bWithinRange;
+				Record.bSeen = bSeen;
+				Record.BlockedAt = BlockedAt;
 			}
+#endif
+			if (!bSeen)
+			{
+				continue;
+			}
+			NearbyInteractables.Add(Point);
+			FInteractionCandidate& Candidate = Candidates.AddDefaulted_GetRef();
+			Candidate.Point = Point;
+			Candidate.AngleDegrees = Angle;
+			Candidate.Distance = Distance;
+			Candidate.Score = ScoreCandidate(Point);
+			Candidate.SortKey = Point->GetPathName();
 		}
 	}
 
-	// 3. Score and find best target
-	AActor* BestTarget = nullptr;
-	float BestScore = -FLT_MAX;
+	// 3. The choice: the point nearest the centre of the view, else the nearest within arm's reach
+	UInteractableComponent* Current = CurrentBestTarget.Get();
+	const int32 Chosen = InteractionTargeting::Choose(Candidates, Current, Targeting);
+	UInteractableComponent* Best = Candidates.IsValidIndex(Chosen) ? Candidates[Chosen].Point : nullptr;
 
-	for (AActor* Candidate : NearbyInteractables)
+	// 4. Events on a change; a target that was destroyed (bHasTarget with no object left) is a change too
+	if (Best != Current || (bHasTarget && !Current))
 	{
-		float Score = ScoreCandidate(Candidate);
-		if (Score > BestScore)
-		{
-			BestScore = Score;
-			BestTarget = Candidate;
-		}
+		SetBestTarget(Best);
 	}
 
-	// 4. Fire events on target change
-	if (BestTarget != CurrentBestTarget.Get())
+#if !UE_BUILD_SHIPPING
+	if (bDraw)
 	{
-		SetBestTarget(BestTarget);
+		InteractionDebug::DrawPass(GetWorld(), GetSightOrigin(), DebugPoints, Best, DetectionTickRate);
 	}
+#endif
 }
 
-void UInteractionComponent::SetBestTarget(AActor* Target)
+void UInteractionComponent::SetBestTarget(UInteractableComponent* Target)
 {
-	AActor* PreviousTarget = CurrentBestTarget.Get();
+	UInteractableComponent* PreviousTarget = CurrentBestTarget.Get();
+	const bool bPreviousDestroyed = bHasTarget && !PreviousTarget;
 	if (UInteractableComponent* Hooked = HookedTargetInteractable.Get())
 	{
 		Hooked->OnOptionsChanged.RemoveDynamic(this, &UInteractionComponent::HandleTargetOptionsChanged);
 	}
 	HookedTargetInteractable.Reset();
 
-	if (PreviousTarget && PreviousTarget != Target)
+	if (bPreviousDestroyed || (PreviousTarget && PreviousTarget != Target))
 	{
+		// Null when the point is gone: there is nothing left to name, and the prompt still has to go.
 		OnInteractableLost.Broadcast(PreviousTarget);
 	}
 
 	CurrentBestTarget = Target;
+	bHasTarget = Target != nullptr;
 
 	if (Target)
 	{
 		// Prompt text can depend on the target's state (a lit vs. dark torch): follow it while it is the target.
-		if (UInteractableComponent* Interactable = Target->FindComponentByClass<UInteractableComponent>())
-		{
-			Interactable->OnOptionsChanged.AddUniqueDynamic(this, &UInteractionComponent::HandleTargetOptionsChanged);
-			HookedTargetInteractable = Interactable;
-		}
+		Target->OnOptionsChanged.AddUniqueDynamic(this, &UInteractionComponent::HandleTargetOptionsChanged);
+		HookedTargetInteractable = Target;
 		if (Target != PreviousTarget)
 		{
 			OnInteractableFound.Broadcast(Target);
@@ -176,8 +228,8 @@ void UInteractionComponent::SetBestTarget(AActor* Target)
 
 void UInteractionComponent::HandleTargetOptionsChanged(UInteractableComponent* Interactable)
 {
-	AActor* Target = CurrentBestTarget.Get();
-	if (Target && Interactable && Interactable->GetOwner() == Target)
+	UInteractableComponent* Target = CurrentBestTarget.Get();
+	if (Target && Interactable == Target)
 	{
 		OnInteractableFound.Broadcast(Target);
 	}
@@ -185,57 +237,175 @@ void UInteractionComponent::HandleTargetOptionsChanged(UInteractableComponent* I
 
 void UInteractionComponent::RefreshCurrentTarget()
 {
-	if (AActor* Target = CurrentBestTarget.Get())
+	if (UInteractableComponent* Target = CurrentBestTarget.Get())
 	{
 		OnInteractableFound.Broadcast(Target);
 	}
 }
 
+AActor* UInteractionComponent::GetCurrentTargetActor() const
+{
+	const UInteractableComponent* Target = CurrentBestTarget.Get();
+	return Target ? Target->GetOwner() : nullptr;
+}
+
 // ===========================================================================
-// Scoring
+// Targeting
 // ===========================================================================
 
-float UInteractionComponent::ScoreCandidate_Implementation(AActor* Candidate) const
+void UInteractionComponent::GetTargetingView(FVector& OutLocation, FVector& OutDirection) const
 {
-	if (!Candidate || !GetOwner())
+	const AActor* Owner = GetOwner();
+	OutLocation = Owner ? Owner->GetActorLocation() : FVector::ZeroVector;
+	OutDirection = Owner ? Owner->GetActorForwardVector() : FVector::ForwardVector;
+
+	const APawn* Pawn = Cast<APawn>(Owner);
+	const APlayerController* PC = Pawn ? Pawn->GetController<APlayerController>() : nullptr;
+	if (PC && PC->PlayerCameraManager)
+	{
+		OutLocation = PC->PlayerCameraManager->GetCameraLocation();
+		OutDirection = PC->PlayerCameraManager->GetCameraRotation().Vector();
+	}
+}
+
+float UInteractionComponent::ScoreCandidate_Implementation(UInteractableComponent* Point) const
+{
+	if (!Point)
 	{
 		return -FLT_MAX;
 	}
+	FVector ViewLocation;
+	FVector ViewDirection;
+	GetTargetingView(ViewLocation, ViewDirection);
+	const float Angle = InteractionTargeting::AngleTo(ViewLocation, ViewDirection, Point->GetInteractionLocation());
+	return InteractionTargeting::DefaultScore(Angle, Point->InteractionPriority, Targeting);
+}
 
+bool UInteractionComponent::CanSeePoint(const UInteractableComponent* Point) const
+{
+	return TraceSight(Point, nullptr);
+}
+
+FVector UInteractionComponent::GetSightOrigin() const
+{
+	const AActor* Owner = GetOwner();
+	if (!Owner)
+	{
+		return FVector::ZeroVector;
+	}
+	const APawn* Pawn = Cast<APawn>(Owner);
+	return Pawn ? Pawn->GetPawnViewLocation() : Owner->GetActorLocation();
+}
+
+bool UInteractionComponent::TraceSight(const UInteractableComponent* Point, FVector* OutBlockedAt) const
+{
+	const AActor* Owner = GetOwner();
+	const AActor* PointOwner = Point ? Point->GetOwner() : nullptr;
+	const UWorld* World = GetWorld();
+	if (!Owner || !PointOwner || !World)
+	{
+		return false;
+	}
+
+	const FVector Eyes = GetSightOrigin();
+	const FVector Place = Point->GetInteractionLocation();
+	if (OutBlockedAt)
+	{
+		*OutBlockedAt = Eyes;
+	}
+
+	// The interactor, what it carries and the point's own actor never hide the point.
+	FCollisionQueryParams Params(SCENE_QUERY_STAT(InteractionSight), false, Owner);
+	TArray<AActor*> Attached;
+	Owner->GetAttachedActors(Attached, true, true);
+	Params.AddIgnoredActors(Attached);
+	Params.AddIgnoredActor(PointOwner);
+
+	// People and other interactables are not the world: the trace goes on past them, a bounded number of times.
+	constexpr int32 MaxSkipped = 8;
+	for (int32 Skipped = 0; Skipped <= MaxSkipped; ++Skipped)
+	{
+		FHitResult Hit;
+		if (!World->LineTraceSingleByChannel(Hit, Eyes, Place, ECC_Visibility, Params))
+		{
+			return true;
+		}
+		const AActor* HitActor = Hit.GetActor();
+		if (HitActor && (HitActor->IsA<APawn>() || HitActor->FindComponentByClass<UInteractableComponent>()))
+		{
+			Params.AddIgnoredActor(HitActor);
+			continue;
+		}
+
+		// The world. A point's body may belong to another actor (a container's mesh, the wall a torch hangs on): a hit
+		// that close to the point's owner is the thing itself, not something in the way.
+		if (OutBlockedAt)
+		{
+			*OutBlockedAt = Hit.ImpactPoint;
+		}
+		const double Slack = Targeting.SightSlack;
+		FBox Bounds(ForceInit);
+		if (Point->GetOwnerCollidingBounds(Bounds))
+		{
+			return Bounds.ExpandBy(Slack).IsInsideOrOn(Hit.ImpactPoint);
+		}
+		return FVector::DistSquared(Hit.ImpactPoint, Place) <= FMath::Square(Slack);
+	}
+	return false;
+}
+
+UInteractableComponent* UInteractionComponent::FindPointOn(AActor* TargetActor) const
+{
+	if (!IsValid(TargetActor) || !GetOwner())
+	{
+		return nullptr;
+	}
+	FVector ViewLocation;
+	FVector ViewDirection;
+	GetTargetingView(ViewLocation, ViewDirection);
 	const FVector OwnerLocation = GetOwner()->GetActorLocation();
-	const float Distance = FVector::Dist(OwnerLocation, Candidate->GetActorLocation());
 
-	// Distance score: 0..1, closer = higher
-	float DistanceScore = 1.0f - FMath::Clamp(Distance / InteractionRange, 0.0f, 1.0f);
-
-	// Angle score: dot product of camera forward and direction to target (-1..1)
-	float AngleScore = 0.0f;
-	APawn* Pawn = Cast<APawn>(GetOwner());
-	APlayerController* PC = Pawn ? Pawn->GetController<APlayerController>() : nullptr;
-	if (PC && PC->PlayerCameraManager)
+	UInteractableComponent* Best = nullptr;
+	bool bBestUsable = false;
+	float BestAngle = 0.0f;
+	double BestDistance = 0.0;
+	TInlineComponentArray<UInteractableComponent*> Points;
+	TargetActor->GetComponents(Points);
+	for (UInteractableComponent* Point : Points)
 	{
-		FVector CameraForward = PC->PlayerCameraManager->GetCameraRotation().Vector();
-		FVector DirectionToTarget = (Candidate->GetActorLocation() - PC->PlayerCameraManager->GetCameraLocation()).GetSafeNormal();
-		AngleScore = FVector::DotProduct(CameraForward, DirectionToTarget);
+		if (!Point->IsEnabled())
+		{
+			continue;
+		}
+		// A point the request check allows comes before one it refuses: on an actor with several points (a vehicle's
+		// doors) the request must not go to a point that is out of range or refuses this interactor while another
+		// would answer.
+		const bool bUsable = CheckInteraction(Point, FGameplayTag()) == EInteractionResult::Success;
+		const FVector Place = Point->GetInteractionLocation();
+		const float Angle = InteractionTargeting::AngleTo(ViewLocation, ViewDirection, Place);
+		const double Distance = FVector::Dist(OwnerLocation, Place);
+		// A usable point first; then the smallest angle; of equal angles the nearer; of equal distances the name that
+		// sorts first.
+		bool bBetter = !Best;
+		if (Best && bUsable != bBestUsable)
+		{
+			bBetter = bUsable;
+		}
+		else if (Best)
+		{
+			bBetter = Angle < BestAngle
+				|| (Angle == BestAngle && (Distance < BestDistance
+					|| (Distance == BestDistance && Point->GetPathName() < Best->GetPathName())));
+		}
+		if (bBetter)
+		{
+			Best = Point;
+			bBestUsable = bUsable;
+			BestAngle = Angle;
+			BestDistance = Distance;
+		}
 	}
-	else
-	{
-		FVector Forward = GetOwner()->GetActorForwardVector();
-		FVector DirectionToTarget = (Candidate->GetActorLocation() - OwnerLocation).GetSafeNormal();
-		AngleScore = FVector::DotProduct(Forward, DirectionToTarget);
-	}
-
-	// Priority score: 0..1
-	float PriorityScore = 0.0f;
-	UInteractableComponent* Interactable = GetInteractable(Candidate);
-	if (Interactable)
-	{
-		PriorityScore = FMath::Clamp(static_cast<float>(Interactable->InteractionPriority) / 10.0f, 0.0f, 1.0f);
-	}
-
-	return (DistanceScore * DistanceWeight)
-		+ (AngleScore * AngleWeight)
-		+ (PriorityScore * PriorityWeight);
+	return Best;
 }
 
 // ===========================================================================
@@ -244,17 +414,17 @@ float UInteractionComponent::ScoreCandidate_Implementation(AActor* Candidate) co
 
 EInteractionResult UInteractionComponent::TryInteract(FGameplayTag InteractionType)
 {
-	AActor* Target = CurrentBestTarget.Get();
-	if (!Target)
-	{
-		return EInteractionResult::Failed;
-	}
-	return TryInteractWith(Target, InteractionType);
+	return TryInteractWithPoint(CurrentBestTarget.Get(), InteractionType);
 }
 
 EInteractionResult UInteractionComponent::TryInteractWith(AActor* TargetActor, FGameplayTag InteractionType)
 {
-	if (CheckInteraction(TargetActor, InteractionType) != EInteractionResult::Success)
+	return TryInteractWithPoint(FindPointOn(TargetActor), InteractionType);
+}
+
+EInteractionResult UInteractionComponent::TryInteractWithPoint(UInteractableComponent* Point, FGameplayTag InteractionType)
+{
+	if (CheckInteraction(Point, InteractionType) != EInteractionResult::Success)
 	{
 		return EInteractionResult::Failed;
 	}
@@ -262,21 +432,15 @@ EInteractionResult UInteractionComponent::TryInteractWith(AActor* TargetActor, F
 	// Client: route through server
 	if (!GetOwner()->HasAuthority())
 	{
-		ServerRPC_RequestInteract(TargetActor, InteractionType);
+		ServerRPC_RequestInteract(Point, InteractionType);
 		return EInteractionResult::InProgress;
 	}
 
 	// Server/standalone: execute directly
-	UInteractableComponent* Interactable = GetInteractable(TargetActor);
-	if (!Interactable)
-	{
-		return EInteractionResult::Failed;
-	}
-
-	FInteractionContext Context = MakeContext(TargetActor, InteractionType);
+	FInteractionContext Context = MakeContext(Point, InteractionType);
 	OnInteractionStarted.Broadcast(Context);
 
-	EInteractionResult Result = Interactable->Interact(GetOwner(), InteractionType);
+	EInteractionResult Result = Point->Interact(GetOwner(), InteractionType);
 
 	if (Result == EInteractionResult::Success)
 	{
@@ -294,20 +458,20 @@ EInteractionResult UInteractionComponent::TryInteractWith(AActor* TargetActor, F
 // Channeled Interaction
 // ===========================================================================
 
-EInteractionResult UInteractionComponent::StartChanneledInteraction(AActor* Target, FGameplayTag InteractionType, float Duration)
+EInteractionResult UInteractionComponent::StartChanneledInteraction(UInteractableComponent* Point, FGameplayTag InteractionType, float Duration)
 {
 	if (ChanneledState == EChanneledState::Channeling)
 	{
 		return EInteractionResult::Failed; // Already channeling
 	}
 
-	const EInteractionResult Check = CheckInteraction(Target, InteractionType);
+	const EInteractionResult Check = CheckInteraction(Point, InteractionType);
 	if (Check != EInteractionResult::Success)
 	{
 		return Check;
 	}
 
-	const float ChannelDuration = ResolveChannelDuration(Target, InteractionType, Duration);
+	const float ChannelDuration = ResolveChannelDuration(Point, InteractionType, Duration);
 	if (ChannelDuration <= 0.0f)
 	{
 		return EInteractionResult::Failed;
@@ -316,12 +480,12 @@ EInteractionResult UInteractionComponent::StartChanneledInteraction(AActor* Targ
 	if (!GetOwner()->HasAuthority())
 	{
 		// The server checks again and runs the authoritative channel; this copy only shows progress.
-		ServerRPC_StartChanneledInteraction(Target, InteractionType, Duration);
+		ServerRPC_StartChanneledInteraction(Point, InteractionType, Duration);
 	}
 
-	BeginChannel(Target, InteractionType, ChannelDuration);
+	BeginChannel(Point, InteractionType, ChannelDuration);
 
-	FInteractionContext Context = MakeContext(Target, InteractionType);
+	FInteractionContext Context = MakeContext(Point, InteractionType);
 	OnInteractionStarted.Broadcast(Context);
 	return EInteractionResult::InProgress;
 }
@@ -340,14 +504,15 @@ void UInteractionComponent::CancelChanneledInteraction()
 
 	ChanneledState = EChanneledState::Cancelled;
 
-	AActor* Target = ChanneledTarget.Get();
-	FInteractionContext Context = MakeContext(Target, ChanneledInteractionType);
+	UInteractableComponent* Point = ChanneledTarget.Get();
+	FInteractionContext Context = MakeContext(Point, ChanneledInteractionType);
 	OnInteractionFailed.Broadcast(Context, EInteractionResult::Cancelled);
 
-	// The server ended a remote player's channel (moved away, target gone): its client stops showing progress.
+	// The server ended a remote player's channel (moved away, target gone): its client stops showing progress. The
+	// point is null when it is gone; the client ends its channel on an answer that names none.
 	if (GetOwner()->HasAuthority() && IsRemotelyControlled())
 	{
-		ClientRPC_InteractionResult(Target, ChanneledInteractionType, EInteractionResult::Cancelled);
+		ClientRPC_InteractionResult(Point, ChanneledInteractionType, EInteractionResult::Cancelled);
 	}
 
 	EndChannel();
@@ -356,14 +521,8 @@ void UInteractionComponent::CancelChanneledInteraction()
 void UInteractionComponent::TickChanneling(float DeltaTime)
 {
 	// Check cancel conditions
-	if (!ChanneledTarget.IsValid())
-	{
-		CancelChanneledInteraction();
-		return;
-	}
-
-	UInteractableComponent* Interactable = GetInteractable(ChanneledTarget.Get());
-	if (!Interactable || !Interactable->IsEnabled())
+	const UInteractableComponent* Point = ChanneledTarget.Get();
+	if (!Point || !Point->IsEnabled())
 	{
 		CancelChanneledInteraction();
 		return;
@@ -377,8 +536,8 @@ void UInteractionComponent::TickChanneling(float DeltaTime)
 		return;
 	}
 
-	// Range check
-	float Dist = FVector::Dist(GetOwner()->GetActorLocation(), ChanneledTarget->GetActorLocation());
+	// Range check, to the point's place: the point may ride a part of its owner that moves
+	float Dist = FVector::Dist(GetOwner()->GetActorLocation(), Point->GetInteractionLocation());
 	if (Dist > InteractionRange * 1.1f)
 	{
 		CancelChanneledInteraction();
@@ -405,8 +564,8 @@ void UInteractionComponent::TickChanneling(float DeltaTime)
 	else if (ChanneledElapsed >= ChanneledDuration + ChannelResultTimeout)
 	{
 		// A client never completes: it holds at full progress for the server's result (G92). None came.
-		UE_LOG(LogIAP, Warning, TEXT("Channeled interaction with %s: no result from the server after %.1f s; cancelled."),
-			*GetNameSafe(ChanneledTarget.Get()), ChannelResultTimeout);
+		UE_LOG(LogIAP, Warning, TEXT("Channeled interaction with %s of %s: no result from the server after %.1f s; cancelled."),
+			*Point->GetName(), *GetNameSafe(Point->GetOwner()), ChannelResultTimeout);
 		CancelChanneledInteraction();
 	}
 }
@@ -419,18 +578,17 @@ void UInteractionComponent::CompleteChanneledInteraction()
 		return;
 	}
 
-	AActor* Target = ChanneledTarget.Get();
-	UInteractableComponent* Interactable = Target ? GetInteractable(Target) : nullptr;
+	UInteractableComponent* Point = ChanneledTarget.Get();
 	const FGameplayTag InteractionType = ChanneledInteractionType;
 
 	ChanneledState = EChanneledState::Completed;
 
-	FInteractionContext Context = MakeContext(Target, InteractionType);
+	FInteractionContext Context = MakeContext(Point, InteractionType);
 
 	EInteractionResult Result = EInteractionResult::Failed;
-	if (Interactable)
+	if (Point)
 	{
-		Result = Interactable->Interact(GetOwner(), InteractionType);
+		Result = Point->Interact(GetOwner(), InteractionType);
 		if (Result == EInteractionResult::Success)
 		{
 			OnInteractionCompleted.Broadcast(Context, Result);
@@ -443,49 +601,21 @@ void UInteractionComponent::CompleteChanneledInteraction()
 
 	if (IsRemotelyControlled())
 	{
-		ClientRPC_InteractionResult(Target, InteractionType, Result);
+		ClientRPC_InteractionResult(Point, InteractionType, Result);
 	}
 
 	EndChannel();
 }
 
-void UInteractionComponent::BeginChannel(AActor* Target, FGameplayTag InteractionType, float Duration)
+float UInteractionComponent::ResolveChannelDuration(const UInteractableComponent* Point, FGameplayTag InteractionType, float Duration) const
 {
-	ChanneledTarget = Target;
-	ChanneledInteractionType = InteractionType;
-	ChanneledDuration = Duration;
-	ChanneledElapsed = 0.0f;
-	ChanneledProgress = 0.0f;
-	ChanneledStartLocation = GetOwner()->GetActorLocation();
-	ChanneledState = EChanneledState::Channeling;
-	// Detection enables the tick on the locally controlled pawn only; a server channel for a remote player needs it too.
-	PrimaryComponentTick.SetTickFunctionEnable(true);
-}
-
-void UInteractionComponent::EndChannel()
-{
-	ChanneledState = EChanneledState::Idle;
-	ChanneledTarget = nullptr;
-	ChanneledElapsed = 0.0f;
-	ChanneledProgress = 0.0f;
-	// The tick stays on while detection runs (UpdateDetectionActive); otherwise it was on for this channel only.
-	const UWorld* World = GetWorld();
-	if (!World || !World->GetTimerManager().IsTimerActive(DetectionTimerHandle))
-	{
-		PrimaryComponentTick.SetTickFunctionEnable(false);
-	}
-}
-
-float UInteractionComponent::ResolveChannelDuration(AActor* TargetActor, FGameplayTag InteractionType, float Duration) const
-{
-	const UInteractableComponent* Interactable = GetInteractable(TargetActor);
-	if (!Interactable)
+	if (!Point)
 	{
 		return 0.0f;
 	}
 
 	// The option as this interactor sees it (an options modifier may change it); no type means the first, as Interact does.
-	const TArray<FInteractionOption> Options = Interactable->GetInteractionOptions(GetOwner());
+	const TArray<FInteractionOption> Options = Point->GetInteractionOptions(GetOwner());
 	const FInteractionOption* Option = InteractionType.IsValid()
 		? Options.FindByPredicate([&InteractionType](const FInteractionOption& Candidate) { return Candidate.InteractionType == InteractionType; })
 		: (Options.Num() > 0 ? &Options[0] : nullptr);
@@ -511,57 +641,83 @@ bool UInteractionComponent::IsRemotelyControlled() const
 	return false;
 }
 
+void UInteractionComponent::BeginChannel(UInteractableComponent* Point, FGameplayTag InteractionType, float Duration)
+{
+	ChanneledTarget = Point;
+	ChanneledInteractionType = InteractionType;
+	ChanneledDuration = Duration;
+	ChanneledElapsed = 0.0f;
+	ChanneledProgress = 0.0f;
+	ChanneledStartLocation = GetOwner()->GetActorLocation();
+	ChanneledState = EChanneledState::Channeling;
+	// Detection enables the tick on the locally controlled pawn only; a server channel for a remote player needs it too.
+	PrimaryComponentTick.SetTickFunctionEnable(true);
+}
+
+void UInteractionComponent::EndChannel()
+{
+	ChanneledState = EChanneledState::Idle;
+	ChanneledTarget = nullptr;
+	ChanneledElapsed = 0.0f;
+	ChanneledProgress = 0.0f;
+	// The tick stays on while detection runs (UpdateDetectionActive); otherwise it was on for this channel only.
+	const UWorld* World = GetWorld();
+	if (!World || !World->GetTimerManager().IsTimerActive(DetectionTimerHandle))
+	{
+		PrimaryComponentTick.SetTickFunctionEnable(false);
+	}
+}
+
 // ===========================================================================
 // Server RPCs
 // ===========================================================================
 
-void UInteractionComponent::ServerRPC_RequestInteract_Implementation(AActor* TargetActor,
+void UInteractionComponent::ServerRPC_RequestInteract_Implementation(UInteractableComponent* Point,
 	FGameplayTag InteractionType)
 {
-	// 1. The client's checks again, with 10% range tolerance for latency
-	const EInteractionResult Check = CheckInteraction(TargetActor, InteractionType, 1.1f);
+	// 1. The client's checks again, with 10% range tolerance for latency. A point that did not resolve here is null: Failed.
+	const EInteractionResult Check = CheckInteraction(Point, InteractionType, 1.1f);
 	if (Check != EInteractionResult::Success)
 	{
-		ClientRPC_InteractionResult(TargetActor, InteractionType, Check);
+		ClientRPC_InteractionResult(Point, InteractionType, Check);
 		return;
 	}
 
 	// 2. Execute
-	UInteractableComponent* Interactable = GetInteractable(TargetActor);
-	EInteractionResult Result = Interactable->Interact(GetOwner(), InteractionType);
+	EInteractionResult Result = Point->Interact(GetOwner(), InteractionType);
 
 	// 3. Notify client
-	ClientRPC_InteractionResult(TargetActor, InteractionType, Result);
+	ClientRPC_InteractionResult(Point, InteractionType, Result);
 }
 
-void UInteractionComponent::ServerRPC_StartChanneledInteraction_Implementation(AActor* Target,
+void UInteractionComponent::ServerRPC_StartChanneledInteraction_Implementation(UInteractableComponent* Point,
 	FGameplayTag InteractionType, float Duration)
 {
 	// A refusal answers, so the client stops the progress it already shows.
 	if (ChanneledState == EChanneledState::Channeling)
 	{
-		ClientRPC_InteractionResult(Target, InteractionType, EInteractionResult::Failed);
+		ClientRPC_InteractionResult(Point, InteractionType, EInteractionResult::Failed);
 		return;
 	}
 
 	// The same checks as the instant path, CanInteract included (G92)
-	const EInteractionResult Check = CheckInteraction(Target, InteractionType, 1.1f);
+	const EInteractionResult Check = CheckInteraction(Point, InteractionType, 1.1f);
 	if (Check != EInteractionResult::Success)
 	{
-		ClientRPC_InteractionResult(Target, InteractionType, Check);
+		ClientRPC_InteractionResult(Point, InteractionType, Check);
 		return;
 	}
 
 	// The option must be offered, and its hold is the server's length, whatever the client asked
-	const float ChannelDuration = ResolveChannelDuration(Target, InteractionType, Duration);
+	const float ChannelDuration = ResolveChannelDuration(Point, InteractionType, Duration);
 	if (ChannelDuration <= 0.0f)
 	{
-		ClientRPC_InteractionResult(Target, InteractionType, EInteractionResult::Failed);
+		ClientRPC_InteractionResult(Point, InteractionType, EInteractionResult::Failed);
 		return;
 	}
 
 	// Server starts its own channeling state machine; it alone completes it
-	BeginChannel(Target, InteractionType, ChannelDuration);
+	BeginChannel(Point, InteractionType, ChannelDuration);
 }
 
 void UInteractionComponent::ServerRPC_CancelChanneledInteraction_Implementation()
@@ -577,11 +733,13 @@ void UInteractionComponent::ServerRPC_CancelChanneledInteraction_Implementation(
 // Client RPC
 // ===========================================================================
 
-void UInteractionComponent::ClientRPC_InteractionResult_Implementation(AActor* TargetActor,
+void UInteractionComponent::ClientRPC_InteractionResult_Implementation(UInteractableComponent* Point,
 	FGameplayTag InteractionType, EInteractionResult Result)
 {
-	// The server's word ends this client's copy of a channel with that target (completed, refused or cancelled there).
-	const bool bEndsChannel = ChanneledState == EChanneledState::Channeling && ChanneledTarget.Get() == TargetActor;
+	// The server's word ends this client's copy of a channel with that point (completed, refused or cancelled there).
+	// An answer that names no point is about a point that is gone or never resolved on the server: one channel runs at a
+	// time, so it is this one's.
+	const bool bEndsChannel = ChanneledState == EChanneledState::Channeling && (!Point || ChanneledTarget.Get() == Point);
 	if (bEndsChannel)
 	{
 		EndChannel();
@@ -592,7 +750,7 @@ void UInteractionComponent::ClientRPC_InteractionResult_Implementation(AActor* T
 		return;
 	}
 
-	FInteractionContext Context = MakeContext(TargetActor, InteractionType);
+	FInteractionContext Context = MakeContext(Point, InteractionType);
 
 	if (Result == EInteractionResult::Success)
 	{
@@ -608,28 +766,30 @@ void UInteractionComponent::ClientRPC_InteractionResult_Implementation(AActor* T
 // Validation Helpers
 // ===========================================================================
 
-EInteractionResult UInteractionComponent::CheckInteraction(AActor* TargetActor, FGameplayTag InteractionType,
+EInteractionResult UInteractionComponent::CheckInteraction(const UInteractableComponent* Point, FGameplayTag InteractionType,
 	float RangeTolerance) const
 {
-	if (!IsValid(TargetActor) || !GetOwner())
+	// 1. The point resolves
+	if (!IsValid(Point) || !IsValid(Point->GetOwner()) || !GetOwner())
 	{
 		return EInteractionResult::Failed;
 	}
 
-	float Distance = FVector::Dist(GetOwner()->GetActorLocation(), TargetActor->GetActorLocation());
+	// 2. Its place is within range of the owner
+	const double Distance = FVector::Dist(GetOwner()->GetActorLocation(), Point->GetInteractionLocation());
 	if (Distance > InteractionRange * RangeTolerance)
 	{
 		return EInteractionResult::OutOfRange;
 	}
 
-	UInteractableComponent* Interactable = GetInteractable(TargetActor);
-	if (!Interactable || !Interactable->IsEnabled())
+	// 3. It is enabled
+	if (!Point->IsEnabled())
 	{
 		return EInteractionResult::Failed;
 	}
 
-	FInteractionContext Context = MakeContext(TargetActor, InteractionType);
-	if (!Interactable->CanInteract(GetOwner(), Context))
+	// 4. It allows this interactor
+	if (!Point->CanInteract(GetOwner(), MakeContext(Point, InteractionType)))
 	{
 		return EInteractionResult::NotAllowed;
 	}
@@ -637,25 +797,16 @@ EInteractionResult UInteractionComponent::CheckInteraction(AActor* TargetActor, 
 	return EInteractionResult::Success;
 }
 
-UInteractableComponent* UInteractionComponent::GetInteractable(AActor* Actor) const
-{
-	if (!Actor)
-	{
-		return nullptr;
-	}
-	return Actor->FindComponentByClass<UInteractableComponent>();
-}
-
-FInteractionContext UInteractionComponent::MakeContext(AActor* TargetActor, FGameplayTag InteractionType) const
+FInteractionContext UInteractionComponent::MakeContext(const UInteractableComponent* Point, FGameplayTag InteractionType) const
 {
 	FInteractionContext Context;
 	Context.Interactor = GetOwner();
-	Context.InteractableActor = TargetActor;
 	Context.InteractionType = InteractionType;
-	if (TargetActor)
+	if (Point && GetOwner())
 	{
-		Context.InteractionLocation = TargetActor->GetActorLocation();
-		Context.Distance = FVector::Dist(GetOwner()->GetActorLocation(), TargetActor->GetActorLocation());
+		Context.InteractableActor = Point->GetOwner();
+		Context.InteractionLocation = Point->GetInteractionLocation();
+		Context.Distance = static_cast<float>(FVector::Dist(GetOwner()->GetActorLocation(), Context.InteractionLocation));
 	}
 	return Context;
 }

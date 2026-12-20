@@ -11,7 +11,9 @@
 #include "Components/Image.h"
 #include "Components/TextBlock.h"
 #include "Components/Spacer.h"
+#include "Blueprint/WidgetLayoutLibrary.h"
 #include "Blueprint/WidgetTree.h"
+#include "GameFramework/PlayerController.h"
 
 void UInteractionPromptWidget::NativeOnInitialized()
 {
@@ -104,29 +106,22 @@ void UInteractionPromptWidget::BuildWidgetTree()
 	}
 }
 
-void UInteractionPromptWidget::ShowPromptForActor(AActor* InteractableActor)
+void UInteractionPromptWidget::ShowPromptForPoint(UInteractableComponent* Point)
 {
-	if (!InteractableActor)
-	{
-		HidePrompt();
-		return;
-	}
-
-	// Read interaction options from the interactable component
-	UInteractableComponent* Interactable = InteractableActor->FindComponentByClass<UInteractableComponent>();
-	if (!Interactable)
+	if (!Point)
 	{
 		HidePrompt();
 		return;
 	}
 
 	// Options for THIS player (the interactable may tailor them, e.g. a torch needs a flame to light).
-	const TArray<FInteractionOption> Options = Interactable->GetInteractionOptions(GetOwningPlayerPawn());
+	const TArray<FInteractionOption> Options = Point->GetInteractionOptions(GetOwningPlayerPawn());
 	if (Options.Num() == 0)
 	{
 		HidePrompt();
 		return;
 	}
+	ShownPoint = Point;
 	if (ActionLabel)
 	{
 		const FInteractionOption& FirstOption = Options[0];
@@ -140,11 +135,62 @@ void UInteractionPromptWidget::ShowPromptForActor(AActor* InteractableActor)
 		}
 	}
 
+	// Placed before it shows, so its first frame is at the point.
+	UpdatePlacement();
 	SetVisibility(ESlateVisibility::HitTestInvisible);
+}
+
+void UInteractionPromptWidget::NativeTick(const FGeometry& MyGeometry, float InDeltaTime)
+{
+	Super::NativeTick(MyGeometry, InDeltaTime);
+
+	if (!IsPromptVisible())
+	{
+		return;
+	}
+	if (!ShownPoint.IsValid())
+	{
+		// The point died while it was shown (an item another player picked up).
+		HidePrompt();
+		return;
+	}
+	UpdatePlacement();
+}
+
+FVector2D UInteractionPromptWidget::ClampToViewport(FVector2D Position, FVector2D ViewportSize, float InsidePadding)
+{
+	auto ClampAxis = [InsidePadding](double Value, double Size)
+	{
+		return Size < 2.0 * InsidePadding ? Size * 0.5 : FMath::Clamp(Value, static_cast<double>(InsidePadding), Size - InsidePadding);
+	};
+	return FVector2D(ClampAxis(Position.X, ViewportSize.X), ClampAxis(Position.Y, ViewportSize.Y));
+}
+
+void UInteractionPromptWidget::UpdatePlacement()
+{
+	// Positions are in the viewport's widget units (pixels over the DPI scale), measured from its top left corner, to
+	// the prompt's centre.
+	const float Scale = UWidgetLayoutLibrary::GetViewportScale(this);
+	const FVector2D ViewportSize = Scale > 0.0f ? UWidgetLayoutLibrary::GetViewportSize(this) / Scale : FVector2D::ZeroVector;
+	FVector2D Position = ViewportSize * FallbackAnchor;
+
+	const UInteractableComponent* Point = ShownPoint.Get();
+	APlayerController* Player = GetOwningPlayer();
+	FVector2D Projected;
+	if (bFollowPoint && Point && Player
+		&& UWidgetLayoutLibrary::ProjectWorldLocationToWidgetPosition(Player, Point->GetInteractionLocation(), Projected, true))
+	{
+		Position = ClampToViewport(Projected + ScreenOffset, ViewportSize, EdgePadding);
+	}
+
+	SetAnchorsInViewport(FAnchors(0.0f, 0.0f, 0.0f, 0.0f));
+	SetAlignmentInViewport(FVector2D(0.5, 0.5));
+	SetPositionInViewport(Position, false);
 }
 
 void UInteractionPromptWidget::HidePrompt()
 {
+	ShownPoint.Reset();
 	SetVisibility(ESlateVisibility::Collapsed);
 }
 
