@@ -293,6 +293,57 @@ bool FInteractionPointsActorRequestTest::RunTest(const FString& Parameters)
 }
 
 // ---------------------------------------------------------------------------
+// A request by actor, on an actor with several points, takes one the request check allows: not the point nearest
+// the view when that one is out of range or refuses the interactor and another would answer.
+// ---------------------------------------------------------------------------
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FInteractionPointsActorRequestUsableTest,
+	"Interaction.Points.ActorRequestTakesUsablePoint",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FInteractionPointsActorRequestUsableTest::RunTest(const FString& Parameters)
+{
+	using namespace InteractionTestHelpers;
+	FWorldScope Scope(TEXT("InteractionPointsActorRequestUsableTest"));
+	UWorld* World = Scope.World;
+	const FGameplayTag Use = CGFGameplayTags::Interaction_Type_Use;
+
+	// The interactor looks along +X with a range of 400.
+	AActor* Player = nullptr;
+	UInteractionComponent* Interaction = SpawnInteractor(World, FVector::ZeroVector, false, Player, 400.0f);
+
+	// One actor, two points: Far is straight ahead and out of range (600 uu), Side is 34 degrees off and in range (361 uu).
+	AActor* Target = nullptr;
+	UInteractableComponent* Far = SpawnWith<UInteractableComponent>(World, FVector(300.0, 0.0, 0.0), false, Target);
+	Far->SetPoint(AddMarker(Target, FVector(300.0, 0.0, 0.0), TEXT("FarMarker")));
+	UInteractableComponent* Side = AddComponent<UInteractableComponent>(Target, TEXT("Side"));
+	Side->SetPoint(AddMarker(Target, FVector(0.0, 200.0, 0.0), TEXT("SideMarker")));
+	int32 FarCalls = 0;
+	int32 SideCalls = 0;
+	GiveUseOption(Far, FarCalls);
+	GiveUseOption(Side, SideCalls);
+
+	TestTrue(TEXT("Out of range ahead, in range to the side: the request by actor takes the point in range"), Interaction->FindPointOn(Target) == Side);
+	TestEqual(TEXT("The request by actor succeeds"), static_cast<int32>(Interaction->TryInteractWith(Target, Use)), static_cast<int32>(EInteractionResult::Success));
+	TestEqual(TEXT("The point in range answered"), SideCalls, 1);
+	TestEqual(TEXT("The point out of range did not"), FarCalls, 0);
+
+	// Both in range now (Far at 350 uu, still straight ahead), and Far refuses this interactor.
+	Far->SetPoint(AddMarker(Target, FVector(50.0, 0.0, 0.0), TEXT("NearMarker")));
+	TestTrue(TEXT("Both usable: the point nearest the view"), Interaction->FindPointOn(Target) == Far);
+	Far->CanInteractHandler = [](AActor*, const FInteractionContext&) { return false; };
+	TestTrue(TEXT("The point ahead refuses: the request by actor takes the one that allows"), Interaction->FindPointOn(Target) == Side);
+	TestEqual(TEXT("The request by actor succeeds again"), static_cast<int32>(Interaction->TryInteractWith(Target, Use)), static_cast<int32>(EInteractionResult::Success));
+	TestEqual(TEXT("The allowing point answered"), SideCalls, 2);
+
+	// Neither usable: the point nearest the view, and the request is refused.
+	Side->CanInteractHandler = [](AActor*, const FInteractionContext&) { return false; };
+	TestTrue(TEXT("None usable: the point nearest the view"), Interaction->FindPointOn(Target) == Far);
+	TestEqual(TEXT("The request is refused"), static_cast<int32>(Interaction->TryInteractWith(Target, Use)), static_cast<int32>(EInteractionResult::Failed));
+	TestEqual(TEXT("No handler ran"), FarCalls + SideCalls, 2);
+	return true;
+}
+
+// ---------------------------------------------------------------------------
 // A point rides its component: the server's channel is cancelled by the distance to the point, not to the owner's origin.
 // ---------------------------------------------------------------------------
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FInteractionPointsMovingPointTest,

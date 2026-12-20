@@ -366,6 +366,7 @@ UInteractableComponent* UInteractionComponent::FindPointOn(AActor* TargetActor) 
 	const FVector OwnerLocation = GetOwner()->GetActorLocation();
 
 	UInteractableComponent* Best = nullptr;
+	bool bBestUsable = false;
 	float BestAngle = 0.0f;
 	double BestDistance = 0.0;
 	TInlineComponentArray<UInteractableComponent*> Points;
@@ -376,16 +377,30 @@ UInteractableComponent* UInteractionComponent::FindPointOn(AActor* TargetActor) 
 		{
 			continue;
 		}
+		// A point the request check allows comes before one it refuses: on an actor with several points (a vehicle's
+		// doors) the request must not go to a point that is out of range or refuses this interactor while another
+		// would answer.
+		const bool bUsable = CheckInteraction(Point, FGameplayTag()) == EInteractionResult::Success;
 		const FVector Place = Point->GetInteractionLocation();
 		const float Angle = InteractionTargeting::AngleTo(ViewLocation, ViewDirection, Place);
 		const double Distance = FVector::Dist(OwnerLocation, Place);
-		// The smallest angle; of equal angles the nearer; of equal distances the name that sorts first.
-		const bool bBetter = !Best || Angle < BestAngle
-			|| (Angle == BestAngle && (Distance < BestDistance
-				|| (Distance == BestDistance && Point->GetPathName() < Best->GetPathName())));
+		// A usable point first; then the smallest angle; of equal angles the nearer; of equal distances the name that
+		// sorts first.
+		bool bBetter = !Best;
+		if (Best && bUsable != bBestUsable)
+		{
+			bBetter = bUsable;
+		}
+		else if (Best)
+		{
+			bBetter = Angle < BestAngle
+				|| (Angle == BestAngle && (Distance < BestDistance
+					|| (Distance == BestDistance && Point->GetPathName() < Best->GetPathName())));
+		}
 		if (bBetter)
 		{
 			Best = Point;
+			bBestUsable = bUsable;
 			BestAngle = Angle;
 			BestDistance = Distance;
 		}

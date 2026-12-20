@@ -157,8 +157,12 @@ Interact input → UInteractionComponent::TryInteract(InteractionType)
 ```
 
 `TryInteractWith(Actor, Type)` is the request by actor (a script, an AI, `vox.Interact`): it takes the actor's point
-with `FindPointOn(Actor)` (its enabled points; the smallest angle off the view, then the nearer, then the path name) and
-goes on as `TryInteractWithPoint`. It needs no target, no sight and no facing.
+with `FindPointOn(Actor)` and goes on as `TryInteractWithPoint`. It needs no target, no sight and no facing.
+`FindPointOn` takes, among the actor's enabled points that the request check allows here (within range, `CanInteract`),
+the one with the smallest angle off the view, then the nearer, then the path name; when the check allows none, the same
+choice among its enabled points, and the request is refused. On an actor with several points the request therefore goes
+to one that can answer. A caller that means one point (or has just turned the view: the camera's view is the one of its
+last update) names it with `TryInteractWithPoint`.
 
 ### Channeled Interaction
 

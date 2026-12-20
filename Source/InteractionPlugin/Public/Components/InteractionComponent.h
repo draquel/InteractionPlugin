@@ -119,8 +119,11 @@ public:
 	/**
 	 * The point of an actor a request by actor uses.
 	 * @param TargetActor The actor
-	 * @return Among its enabled points, the one with the smallest angle from this interactor's view (ties: the nearer,
-	 *         then the name); null when it has none
+	 * @return Among its enabled points that the request check allows here (within range, CanInteract), the one with the
+	 *         smallest angle from this interactor's view (ties: the nearer, then the name); when the check allows none,
+	 *         the same choice among its enabled points, so the request is refused; null when it has no enabled point.
+	 *         The view is the player's camera as it stood at its last update: a caller that has just turned the view and
+	 *         means one point names it with TryInteractWithPoint
 	 */
 	UFUNCTION(BlueprintCallable, Category = "Interaction")
 	UInteractableComponent* FindPointOn(AActor* TargetActor) const;
