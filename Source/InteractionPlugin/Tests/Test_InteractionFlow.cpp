@@ -146,6 +146,55 @@ bool FInteractionFlowSourceRefusesTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+// An owner that refuses finds no target either: nothing is offered to a player who could not use it (a seated one).
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FInteractionFlowRefusingSourceDetectsNothingTest,
+	"Interaction.Flow.RefusingSourceDetectsNothing",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FInteractionFlowRefusingSourceDetectsNothingTest::RunTest(const FString& Parameters)
+{
+	using namespace InteractionTestHelpers;
+	FWorldScope Scope(TEXT("InteractionFlowRefusingSourceDetectsNothingTest"));
+	UWorld* World = Scope.World;
+	World->InitializeActorsForPlay(FURL()); // the owner is asked through its interface (SourceRefuses)
+
+	// One actor 300 uu ahead with a colliding cube (detection finds actors by their shapes) and a point on its near side.
+	AActor* Car = World->SpawnActor<AActor>(FVector(300.0, 0.0, 0.0), FRotator::ZeroRotator);
+	USceneComponent* Root = NewObject<USceneComponent>(Car, TEXT("Root"));
+	Car->SetRootComponent(Root);
+	Root->RegisterComponent();
+	Car->SetActorLocation(FVector(300.0, 0.0, 0.0));
+	if (!TestNotNull(TEXT("The engine's cube mesh"), AddBlockingCube(Car, FVector::ZeroVector)))
+	{
+		return true;
+	}
+	UInteractableComponent* Point = AddComponent<UInteractableComponent>(Car, TEXT("P1"));
+	Point->SetPoint(nullptr, NAME_None, FVector(-80.0, 0.0, 0.0));
+	int32 Calls = 0;
+	GiveUseOption(Point, Calls);
+
+	AActor* Player = nullptr;
+	UInteractionComponent* Interaction = SpawnInteractor(World, FVector::ZeroVector, false, Player, 400.0f, FRotator::ZeroRotator, AInteractionTestSource::StaticClass());
+	AInteractionTestSource* Source = Cast<AInteractionTestSource>(Player);
+	if (!TestNotNull(TEXT("The interactor's owner is the test source"), Source))
+	{
+		return true;
+	}
+	Interaction->RefreshDetection();
+	TestTrue(TEXT("An owner that allows it finds the point"), Interaction->CurrentBestTarget.Get() == Point);
+	TestEqual(TEXT("in its reach"), Interaction->NearbyInteractables.Num(), 1);
+
+	Source->bMayInteract = false;
+	Interaction->RefreshDetection();
+	TestNull(TEXT("An owner that refuses has no target"), Interaction->CurrentBestTarget.Get());
+	TestEqual(TEXT("and nothing in its reach"), Interaction->NearbyInteractables.Num(), 0);
+
+	Source->bMayInteract = true;
+	Interaction->RefreshDetection();
+	TestTrue(TEXT("Allowing it again, the next pass finds the point"), Interaction->CurrentBestTarget.Get() == Point);
+	return true;
+}
+
 // An owner that says nothing (it does not implement the interface) is allowed, as before.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FInteractionFlowSourceWithoutAnswerTest,
 	"Interaction.Flow.SourceWithoutAnswer",

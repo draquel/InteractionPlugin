@@ -115,6 +115,14 @@ void UInteractionComponent::TickDetection()
 	{
 		return;
 	}
+	// An owner that refuses every interaction now (a seated character) is offered nothing: no target, so no prompt for
+	// what a request would be refused (CheckInteraction's fifth test).
+	if (Owner->Implements<UCGFInteractionSourceInterface>() && ICGFInteractionSourceInterface::Execute_IsInteractionRefused(Owner))
+	{
+		NearbyInteractables.Reset();
+		SetBestTarget(nullptr);
+		return;
+	}
 
 	// 1. The actors the strategy finds
 	TArray<AActor*> Actors;
