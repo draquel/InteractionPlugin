@@ -1,6 +1,6 @@
 # InteractionPlugin — Plugin Instructions
 
-> State as of 2026-11-02 (code review CR5).
+> State as of 2026-12-20 (interaction points and aim-first targeting, D296; before it, code review CR5).
 
 ## Purpose
 
@@ -13,8 +13,9 @@ the framework depends on it.
 
 ## Reading Order
 
-1. `Documentation/INTERACTION_SYSTEM.md` — detection and scoring, detection strategies, instant and channeled flows,
-   `AWorldItem` and the pool, interactable patterns, server validation.
+1. `Documentation/INTERACTION_SYSTEM.md` — interaction points, detection and the aim-first choice, the sight rule,
+   detection strategies, instant and channeled flows, the prompt, `AWorldItem` and the pool, interactable patterns,
+   today's interactables, server validation.
 2. `Plugins/CommonGameFramework/Documentation/ARCHITECTURE.md` — the pickup flow across plugins, the plugin boundaries.
 3. `Plugins/CommonGameFramework/Documentation/COMMON_TYPES.md` — `FInteractionOption`, `FInteractionContext`, the
    interaction delegates, `Interaction.Type.*` tags.
@@ -26,17 +27,19 @@ InteractionPlugin/
 ├── Source/InteractionPlugin/
 │   ├── Public/
 │   │   ├── Components/
-│   │   │   ├── InteractionComponent.h        ← on the interactor: detection, TryInteract, channeled flow, server RPCs
-│   │   │   └── InteractableComponent.h       ← on the target: options, enable/disable, Interact + InteractionHandler
+│   │   │   ├── InteractionComponent.h        ← on the interactor: detection, the target, TryInteract, channeled flow, server RPCs
+│   │   │   └── InteractableComponent.h       ← an interaction point: its place, options, enable/disable, Interact + InteractionHandler
+│   │   ├── Types/InteractionTargeting.h      ← the targeting numbers and the aim-first choice (plain functions)
 │   │   ├── Detection/
 │   │   │   ├── InteractionDetectionStrategy.h← abstract strategy (EditInlineNew)
 │   │   │   ├── SphereOverlapDetection.h      ← overlap around the interactor (third person)
 │   │   │   └── LineTraceDetection.h          ← camera trace (first person)
 │   │   ├── Actors/WorldItem.h                ← pooled item-in-the-world actor (FItemInstance + mesh + pickup)
 │   │   ├── Subsystems/WorldItemPoolSubsystem.h ← world subsystem: pool of AWorldItem actors
-│   │   ├── UI/InteractionPromptWidget.h      ← code-built prompt ("E — Pick Up X")
+│   │   ├── UI/InteractionPromptWidget.h      ← code-built prompt ("E — Pick Up X"); follows its point on screen
 │   │   └── InteractionPlugin.h               ← module header, log category LogIAP
-│   ├── Private/ (mirrors Public)
+│   ├── Private/ (mirrors Public)             ← plus InteractionDebug (Interaction.Debug.Draw) and
+│   │                                           Testing/InteractionEventRecorder (a reflected listener for tests)
 │   └── Tests/                                ← automation tests (Interaction.*)
 └── InteractionPlugin.uplugin
 ```
@@ -46,22 +49,35 @@ InteractionPlugin/
 ### UInteractionComponent (the interactor)
 
 - `InteractionRange` (1,000 uu), `DetectionTickRate` (0.1 s: detection is a timer, never per frame, and runs on the
-  locally controlled pawn only), `DetectionStrategy` (instanced), scoring weights (`DistanceWeight`, `AngleWeight`,
-  `PriorityWeight`), `CancelMoveThreshold` (50 uu), `ChannelResultTimeout` (2 s: how long a client holds a finished
-  channel for the server's result). No damage cancel: the unread `bCancelOnDamage` was removed (G92).
-- `TryInteract(Type)` on the current best target; `TryInteractWith(Target, Type)`;
-  `StartChanneledInteraction(Target, Type, Duration)` (returns `InProgress` or the refusal) /
-  `CancelChanneledInteraction()`; `RefreshCurrentTarget()`. `CheckInteraction` is the one predicate both machines run.
-- Delegates: `OnInteractableFound` / `OnInteractableLost` (drive the prompt), `OnInteractionStarted`,
+  locally controlled pawn only), `DetectionStrategy` (instanced), `Targeting` (`FInteractionTargetingSettings`: the aim
+  cone, the close reach, the two stick margins, the priority's worth in degrees, the sight slack),
+  `CancelMoveThreshold` (50 uu), `ChannelResultTimeout` (2 s: how long a client holds a finished channel for the
+  server's result). No damage cancel: the unread `bCancelOnDamage` was removed (G92).
+- Its state names points: `NearbyInteractables` (the points in reach: enabled, allowed, within range, seen) and
+  `CurrentBestTarget` (the choice among them: the one looked at inside the aim cone, else the nearest within the close
+  reach, the current one kept unless beaten by the stick margin); `GetCurrentTargetActor()`. `RefreshDetection()` runs
+  one pass now. `CanSeePoint(Point)` is the sight rule; `ScoreCandidate(Point)` orders the points inside the cone
+  (overridable).
+- `TryInteract(Type)` on the current target; `TryInteractWithPoint(Point, Type)`; `TryInteractWith(Actor, Type)` (the
+  actor's point by `FindPointOn`, no target or sight needed); `StartChanneledInteraction(Point, Type, Duration)`
+  (returns `InProgress` or the refusal) / `CancelChanneledInteraction()`; `RefreshCurrentTarget()`. `CheckInteraction`
+  is the one predicate both machines run.
+- Delegates: `OnInteractableFound` / `OnInteractableLost` (drive the prompt; they carry the point as a
+  `UActorComponent*`, null in the lost event when the point was destroyed), `OnInteractionStarted`,
   `OnInteractionCompleted` / `OnInteractionFailed`, `OnChanneledProgress`.
 - Server RPCs `ServerRPC_RequestInteract`, `ServerRPC_StartChanneledInteraction`,
   `ServerRPC_CancelChanneledInteraction`; `ClientRPC_InteractionResult` reports back.
 
 ### UInteractableComponent (the target)
 
-- The component is what makes an actor interactable: the interaction component finds it with `FindComponentByClass`.
-  It offers `GetInteractionOptions`, `CanInteract` and `Interact` itself; CommonGameFramework's
-  `ICGFInteractableInterface` is not implemented by it or anything else.
+- The component is an interaction point, and what makes an actor interactable: the interaction component takes every
+  one of them on the actors its strategy finds, so an actor may carry several. It offers `GetInteractionOptions`,
+  `CanInteract` and `Interact` itself; CommonGameFramework's `ICGFInteractableInterface` is not implemented by it or
+  anything else.
+- Its place is `GetInteractionLocation()`, read live: `PointComponent` (and `PointSocket`) with `PointOffset`, else the
+  actor's transform applied to `PointOffset`, else the centre of the owner's colliding bounds. `SetPoint` sets the
+  three. The place is not replicated: set it the same way on every machine.
+- `CanInteractHandler`: a native hook `CanInteract` asks when bound (a refusal that depends on the interactor).
 - `InteractionOptions` (`FInteractionOption`: type tag, display text, priority, hold), `InteractionPriority`,
   `bIsEnabled` (replicated, `BlueprintReadOnly`; change it on the server with `Enable()` / `Disable()` /
   `SetEnabled()`; disabling fires `OnInteractableLost` on anyone targeting it).
@@ -102,8 +118,10 @@ InteractionPlugin/
 ## Rules
 
 1. **Detection is client-side, interaction is server-side.** The server never runs detection. Every request is checked
-   again on the server (target valid, within 1.1 x `InteractionRange`, an enabled `UInteractableComponent`,
-   `CanInteract`) before `Interact` runs. Detection runs exactly while the owning pawn is locally controlled, re-checked
+   again on the server (the point resolves, its place is within 1.1 x `InteractionRange` of the owner's location, it is
+   enabled, `CanInteract`) before `Interact` runs. Range is measured to the point's place, never to the actor's origin.
+   Sight, the aim cone and the close reach are the client's way to pick a target and never part of this check: do not
+   add them to `CheckInteraction`. Detection runs exactly while the owning pawn is locally controlled, re-checked
    on every controller change: a respawned pawn runs BeginPlay before it is possessed, so a BeginPlay-only check leaves
    it blind (no target, E does nothing) for the rest of the session.
 2. **Channeled interactions complete on the server only (G92).** The server runs the channel from
@@ -119,16 +137,23 @@ InteractionPlugin/
 5. **Interactable actors that keep state replicate it themselves** (door state, chest opened, container searched) and
    `Disable()` their component when they are spent so the prompt dies on every machine.
 6. **New interaction kinds are new tags** (`Interaction.Type.*` in CommonGameFramework), never new enum values.
-7. **Every interactable needs a simple collision shape.** `USphereOverlapDetection` queries simple shapes only, so a mesh
-   exported without simple collision is invisible to detection (no prompt, E does nothing). Give such actors their own
-   query-only box (the dungeon wall torch and container do). `vox.Interact detect` and the
+7. **Every interactable needs a simple collision shape, and it must cover the body.** `USphereOverlapDetection` queries
+   simple shapes only, so a mesh exported without simple collision is invisible to detection (no prompt, E does
+   nothing). Give such actors their own query-only box (the dungeon wall torch and container do). The box also places
+   the default point (the centre of the owner's colliding bounds) and tells the sight rule what counts as the thing
+   itself: when the body is another actor's (an instanced mesh, the wall), a box that does not cover it leaves the
+   point hidden behind its own body. Reshape the box, do not widen `Targeting.SightSlack`. An interactable used from
+   inside or on top of itself (the elevator's car) gets a point of its own with `PointOffset` or `SetPoint`. `vox.Interact detect` and the
    `VoxelWorlds.POI.InteractionDetection` tests go through detection; plain `vox.Interact` does not.
 8. **Per-player prompt text uses `OptionsModifier`; state changes call `NotifyOptionsChanged()`.** The prompt reads
    `GetInteractionOptions` for the local pawn, so a native `OptionsModifier` can tailor text to the interactor (a dark
    torch reads "Light torch" only to someone carrying a flame). When an interactable's options or text change, call
    `NotifyOptionsChanged()` on every machine: the interaction component re-announces its current target and the prompt
    refreshes. An interactor whose own state changes what targets offer calls `RefreshCurrentTarget()`.
-9. **World items rest on the ground and go back to the pool.** `SnapToGround()` runs at spawn and after the real mesh
+9. **A point named in a request must resolve on the server.** A point is a default subobject of its actor, or made on
+   the server and replicated, or made on both machines under one name and marked net addressable. A point made at run
+   time on one machine only arrives as null and is answered `Failed`.
+10. **World items rest on the ground and go back to the pool.** `SnapToGround()` runs at spawn and after the real mesh
    loads; pickup returns the actor through `UWorldItemPoolSubsystem::ReturnWorldItem` (resetting it alone left it
    counted as active until its despawn timer and could exhaust the pool).
 
@@ -142,10 +167,17 @@ PrivateDependencyModuleNames: ItemInventoryPlugin (AWorldItem), UMG, Slate, Slat
 ## Logging and Tests
 
 - Log category `LogIAP` (`InteractionPlugin.h`).
-- Tests in `Source/InteractionPlugin/Tests/`: `Interaction.Flow.LineTraceAndInteract` (the line-trace strategy detects
+- The debug drawing: `Interaction.Debug.Draw 1` (not in Shipping) draws each pass of the local player: every point of
+  the detected actors (green the target, yellow in reach, red out of reach or unseen), its sight line, its angle and
+  distance.
+- Tests in `Source/InteractionPlugin/Tests/`: `Interaction.Points.*` (a point's place, two points on one actor, the
+  server's range to the point, an unresolved point, a request by actor, a point that moves, the prompt's clamp),
+  `Interaction.Targeting.*` (the choice without a world: aim against nearness, the close reach, the stick, priority,
+  ties, the angle; and with one: a detection pass, sight, a target that dies), `Interaction.Flow.LineTraceAndInteract` (the line-trace strategy detects
   an interactable, `TryInteractWith` runs its handler, a disabled or out-of-range one fails), `Interaction.Channeled.*`
   (simulated server/client in one world with `CGFTesting::FRPCCall`: the server alone runs the handler, at the option's
   hold whatever the client asked; the server's refusals, the client's wait and timeout, cancels on both sides) and
   `Interaction.WorldItem.SnapAlongGravity` (a world item resting along a planet's gravity). VoxelWorldPOI's
-  `VoxelWorlds.POI.InteractionDetection.*` covers detection of self-shaped interactables. Not covered yet: the scoring
-  function, the pool's return-and-reuse cycle.
+  `VoxelWorlds.POI.InteractionDetection.*` covers detection of self-shaped interactables and each one as the target of
+  a whole pass. `Tests/InteractionTestHelpers.h` has the world, the interactor and the simulated server and client.
+  Not covered yet: the pool's return-and-reuse cycle.

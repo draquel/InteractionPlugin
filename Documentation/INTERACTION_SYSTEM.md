@@ -1,13 +1,40 @@
 # Interaction System
 
-> State as of 2026-11-02 (code review CR5).
+> State as of 2026-12-20 (interaction points and aim-first targeting, D296; before it, code review CR5).
 
 ## Overview
 
-The design of InteractionPlugin: detection and scoring, the interaction component's instant and channeled flows, the
-interactable component, the world item actor and its pool, and server validation. How the plugin fits with
+The design of InteractionPlugin: interaction points, detection and the aim-first choice of a target, the interaction
+component's instant and channeled flows, the interactable component, the prompt, the world item actor and its pool, and
+server validation. How the plugin fits with
 ItemInventoryPlugin and EquipmentPlugin is in `Plugins/CommonGameFramework/Documentation/ARCHITECTURE.md`. Module
 `InteractionPlugin`, log category `LogIAP`.
+
+---
+
+## Interaction Points
+
+An interaction point is one `UInteractableComponent`: a place, a prompt, options and an enabled state of its own. An
+actor may carry several (a vehicle's doors, its trunk and its fuel cap); every actor that had one interactable has one
+point. The interactor's state, its requests and its RPCs name a point, not an actor: `NearbyInteractables` and
+`CurrentBestTarget` hold points, and `GetCurrentTargetActor()` gives the target's owner.
+
+A point's place is `GetInteractionLocation()`, read live on every use, so it follows a moving owner or component:
+
+| Set on the point | Its place |
+|---|---|
+| `PointComponent` (and `PointSocket`), with `PointOffset` | The component's (the socket's) transform applied to the offset |
+| `PointOffset` only | The actor's transform applied to the offset |
+| Nothing (the default) | The centre of the owner's colliding bounds; the owner's origin for an owner with no colliding component |
+
+`SetPoint(Component, Socket, Offset)` sets the three from C++ or Blueprint. The place is not replicated: set it the same
+way on every machine (a constructor, or a call made on every machine).
+
+**Several points on one actor, over the network.** A request names its point in an RPC, so the server must be able to
+resolve the client's reference to it. A point is reachable when it is a default subobject of its actor (made in the
+constructor), or made on the server and replicated, or made on both machines under one name and marked net addressable
+(`SetNetAddressable`). A point made at run time on one machine only does not resolve on the other, and the server
+answers `Failed`.
 
 ---
 
@@ -19,13 +46,20 @@ ItemInventoryPlugin and EquipmentPlugin is in `Plugins/CommonGameFramework/Docum
 
 ```
 1. DetectionStrategy->DetectInteractables(Owner, InteractionRange) → candidate actors
-2. keep actors with an enabled UInteractableComponent whose CanInteract(Owner, Context) is true → NearbyInteractables
-3. score each candidate (ScoreCandidate); the highest is the best target
-4. when the best target changes: OnInteractableLost for the old one, OnInteractableFound for the new one
+2. every UInteractableComponent of those actors is a point; a point is in reach when it is enabled, its CanInteract
+   allows the owner, its place is within InteractionRange of the owner's location, and it is seen (the sight rule)
+   → NearbyInteractables
+3. the choice (InteractionTargeting::Choose) names the target among the points in reach, or none
+4. when the target changes: OnInteractableLost for the old one, OnInteractableFound for the new one
 ```
 
-The best target's `OnOptionsChanged` is followed while it is the target, so a change of prompt text (a torch lit or put
-out) re-announces it through `OnInteractableFound`.
+The two events are CommonGameFramework's and carry the point as a `UActorComponent*` (a receiver that needs the
+interactable casts). The lost event carries null when the target was destroyed (an item another player picked up): it
+still fires, once, so a prompt comes down. The target's `OnOptionsChanged` is followed while it is the target, so a
+change of prompt text (a torch lit or put out) re-announces it through `OnInteractableFound`.
+
+`RefreshDetection()` runs one pass now, on a locally controlled owner or one with no controller (a test, a script
+after a teleport), without waiting for the timer.
 
 **Detection runs only on the locally controlled pawn.** The server never detects; it checks requests when they arrive.
 The timer starts and stops with local control, not with BeginPlay: the component binds the owning pawn's
@@ -34,20 +68,64 @@ A respawned pawn is spawned (BeginPlay) before the game mode possesses it; gatin
 no detection, so `TryInteract` would have no target. Losing local control clears the nearby list and broadcasts
 `OnInteractableLost` for the current target.
 
-### Scoring
+### The Choice (aim first)
+
+Range says what is in reach; among the points in reach, the one the player looks at is the target (D296). The view is
+the player's camera, or the owner's location and forward vector for an owner with no player. `InteractionTargeting`
+(`Types/InteractionTargeting.h`) is the choice as plain functions over plain data, tested without a world:
 
 ```
-Score = DistanceScore * DistanceWeight + AngleScore * AngleWeight + PriorityScore * PriorityWeight
+angle of a point = degrees between the view's direction and the line from the view to the point's place
+                   (180 for a point at the view's own location)
 
-DistanceScore = 1 - clamp(Distance / InteractionRange, 0, 1)        closer = higher
-AngleScore    = dot(view forward, direction to the target)          -1..1; the camera's view for a player,
-                                                                     else the actor's forward
-PriorityScore = clamp(UInteractableComponent::InteractionPriority / 10, 0, 1)
-
-Default weights: Distance 0.4, Angle 0.4, Priority 0.2
+1. the points whose angle is within AimConeDegrees: the best score wins
+       score = -(angle - InteractionPriority * PriorityDegrees)        ScoreCandidate, overridable
+2. with none in the cone, the points within CloseReach of the owner: the nearest wins (arm's reach, no aiming:
+   an item at the feet, a thing beside or behind the player)
+3. with none of either: no target
 ```
 
-`ScoreCandidate` is a `BlueprintNativeEvent`: a game can override it (prefer quest objects regardless of distance).
+The current target is kept in whichever of the two groups is chosen from, unless another point beats it by the stick
+margin (`StickDegrees` of score in the cone, `StickDistance` by nearness), so the target does not flicker between two
+near-equal points while the player stands still. Ties go to the nearer point, then to the point whose path name sorts
+first; the current target wins every tie.
+
+The numbers are `UInteractionComponent::Targeting` (`FInteractionTargetingSettings`), changeable in play:
+
+| Value | Default | What it does |
+|---|---|---|
+| `AimConeDegrees` | 25 | A point within this angle of the view's direction can be chosen by aim |
+| `CloseReach` | 150 uu | With nothing in the cone, the nearest point within this distance of the owner is the target |
+| `StickDegrees` | 4 | In the cone, another point takes the target only when its score is better by more than this |
+| `StickDistance` | 25 uu | By nearness, another point takes the target only when it is nearer by more than this |
+| `PriorityDegrees` | 2 | Each step of a point's `InteractionPriority` counts as this many degrees nearer the view's centre |
+| `SightSlack` | 20 uu | A blocking hit this close to the point's owner's colliding bounds does not hide the point |
+
+`ScoreCandidate(Point)` is a `BlueprintNativeEvent`: a game can override it (prefer quest objects). It orders the points
+inside the cone and nothing else: the cone tests the angle itself, and nearness decides when the cone is empty.
+
+### The Sight Rule
+
+A point behind a wall is not in reach. `CanSeePoint(Point)` traces from the pawn's view location
+(`APawn::GetPawnViewLocation`; the owner's location for an owner that is no pawn) to the point's place on the Visibility
+channel, simple collision. The interactor's owner, the actors attached to it and the point's owner are ignored. A
+blocking hit on a pawn or on an actor with an interactable is skipped and the trace goes on (at most 8 times): another
+player or another interactable does not hide a point. Any other blocking hit hides the point, unless it lies inside the
+point's owner's colliding bounds grown by `SightSlack` (inside a ball of the slack round the place, for an owner with no
+colliding component): a point's body may belong to another actor (a container's instanced mesh, the wall a torch hangs
+on), and a dropped item's centre can sit a few centimetres under the terrain's collision.
+
+Sight, the cone and the close reach are the client's way to pick a target, and never part of a request's validation.
+The server has no camera for the player and no reason to trust one: it checks that the point resolves, is enabled, is
+within range and allows the interactor (see "Interaction Validation on the Server"), and a request by actor
+(`TryInteractWith`) works with the interactor facing away or with something between them.
+
+### The Debug Drawing
+
+`Interaction.Debug.Draw 1` (not in Shipping builds) draws each pass of the local player for the pass's length: a sphere
+at every point of the detected actors (green the target, yellow in reach, red out of reach or unseen), the sight line to
+each point in range (red to the hit where it was blocked, with a dot at the hit) and a line of text at each point: its
+owner and name, its angle, its distance. It is the tool for tuning the six values and for placing a point.
 
 ### Detection Strategies
 
@@ -69,22 +147,26 @@ actor; subclasses implement `DetectInteractables(SourceActor, InteractionRange, 
 
 ```
 Interact input → UInteractionComponent::TryInteract(InteractionType)
-    → TryInteractWith(CurrentBestTarget, Type)
-        → CheckInteraction: target valid, within InteractionRange, an enabled UInteractableComponent, CanInteract
-        → client: ServerRPC_RequestInteract(Target, Type), returns InProgress
+    → TryInteractWithPoint(CurrentBestTarget, Type)
+        → CheckInteraction: the point resolves, is enabled, is within InteractionRange (to its place), CanInteract
+        → client: ServerRPC_RequestInteract(Point, Type), returns InProgress
               server checks again (see Multiplayer), runs Interact, answers with ClientRPC_InteractionResult
               → OnInteractionCompleted (Success) or OnInteractionFailed on the client
         → server / standalone: OnInteractionStarted, UInteractableComponent::Interact(Owner, Type),
               OnInteractionCompleted or OnInteractionFailed, returns the result
 ```
 
+`TryInteractWith(Actor, Type)` is the request by actor (a script, an AI, `vox.Interact`): it takes the actor's point
+with `FindPointOn(Actor)` (its enabled points; the smallest angle off the view, then the nearer, then the path name) and
+goes on as `TryInteractWithPoint`. It needs no target, no sight and no facing.
+
 ### Channeled Interaction
 
 For interactions that take time (an option with `bRequiresHold` and a `HoldDuration`):
 
 ```
-StartChanneledInteraction(Target, Type, Duration) → EInteractionResult:
-    CheckInteraction; the target must offer the option (the first one when Type is empty)
+StartChanneledInteraction(Point, Type, Duration) → EInteractionResult:
+    CheckInteraction; the point must offer the option (the first one when Type is empty)
     length = Duration, never shorter than the option's HoldDuration when it has bRequiresHold (ResolveChannelDuration)
     client: also ServerRPC_StartChanneledInteraction; the server runs CheckInteraction (with the 1.1 range
         tolerance, CanInteract included) and ResolveChannelDuration itself and starts its own channel, or answers the
@@ -92,8 +174,8 @@ StartChanneledInteraction(Target, Type, Duration) → EInteractionResult:
     state Channeling (the tick is turned on), OnInteractionStarted; returns InProgress
 
 Tick while Channeling (TickComponent), on both machines:
-    cancel when the target is gone or disabled, the owner moved more than CancelMoveThreshold (50 uu)
-    from where it started, or the target is beyond 1.1 x InteractionRange
+    cancel when the point is gone or disabled, the owner moved more than CancelMoveThreshold (50 uu)
+    from where it started, or the point's place is beyond 1.1 x InteractionRange
     progress = elapsed / length → OnChanneledProgress
     at the length:
         server / standalone: UInteractableComponent::Interact, OnInteractionCompleted or OnInteractionFailed, back to
@@ -266,11 +348,41 @@ InteractionOptions:
 `Interact(Interactor, Type)` runs the owner's `InteractionHandler` (bound in C++) and fires `OnInteractionTriggered`
 for Blueprint; it runs where the flow executes, the server.
 
+### The Prompt
+
+`UInteractionPromptWidget::ShowPromptForPoint(Point)` shows the point's first option and follows the point on screen:
+each frame it projects the point's place, adds `ScreenOffset` (48 px up), and keeps the result `EdgePadding` (64 px)
+inside the viewport (`ClampToViewport`). When the place cannot be projected (it is behind the camera) or `bFollowPoint`
+is off, the prompt sits at `FallbackAnchor` (a fraction of the viewport; the character's controller sets 0.5, 0.7). A
+point that dies hides the prompt. The widget places itself; its owner adds it to the viewport and sets no anchors.
+
 ### Enable / Disable
 
 `bIsEnabled` decides whether detection sees the component. It replicates and is `BlueprintReadOnly`: change it on the
 server with `Enable()`, `Disable()` or `SetEnabled()` (`OnStatusChanged` fires). Use cases: a looted chest, an NPC in
-combat, a door while it animates. Disabling fires `OnInteractableLost` on any player targeting it.
+combat, a door while it animates. Disabling fires `OnInteractableLost` on any player targeting it, on that player's
+next pass. `CanInteractHandler` is the native hook for a refusal that depends on the interactor (beside
+`InteractionHandler` and `OptionsModifier`): when bound, `CanInteract` asks it.
+
+### Today's Interactables
+
+Each of the project's interactables, checked in play with the drawing on (2026-12-20, third person, VoxelDemo and its
+tiled dungeon): where its default place is, whether it is seen from where a player stands, and whether it is the target
+when looked at.
+
+| Interactable | Its place | Result |
+|---|---|---|
+| `AWorldItem` (a dropped item) | Its bounds' centre | An item the player drops lands about 1.5 m ahead and is the target with the camera level; seen although its centre can sit under the terrain (the slack). Of three items 0.8 to 2 m apart, each is the target when aimed at |
+| `APOILootChest` | Its bounds' centre, 32 above its origin | Seen; the target from 1.6 m unaimed and when looked at |
+| `APOICampsite` | The centre of the fire's and the bench's bounds, between the two | Seen; the target when looked at from 2.2 m, and by the close reach from 1.4 m |
+| `APOIDungeonContainer` | Its query box's centre (the box is its root and encloses the crate) | Seen; the target when looked at |
+| `APOIDungeonDoor` | The leaf's centre, 116 above the floor; it follows the leaf as it swings | Seen and the target shut (2.2 m) and open (from the other side, 3.2 m) |
+| `APOIDungeonTorch` | Its query box's centre, 20 out from the wall | Seen; the target when looked at from 1.6 m |
+| `APOIElevatorCallPost` | The post's centre, 61 above the pad | Seen; the target when looked at from 2.1 m |
+| `APOIElevatorCar` | A point of its own: the middle of the car, 100 above the platform's top (`PointOffset`) | The default place was in the floor under the rider, out of arm's reach from the platform's edge. With its own point: the target from anywhere on the platform, looking outward or inward, and from beside the pad |
+
+An interactable used from inside or on top of itself needs a point of its own (the elevator's car); one whose body is
+another actor's needs a query box that covers that body (rule 7 in the plugin's instructions), not a wider slack.
 
 ---
 
@@ -279,32 +391,42 @@ combat, a door while it animates. Disabling fires `OnInteractableLost` on any pl
 ### Interaction Validation on the Server
 
 ```cpp
-EInteractionResult UInteractionComponent::CheckInteraction(AActor* TargetActor, FGameplayTag InteractionType,
+EInteractionResult UInteractionComponent::CheckInteraction(const UInteractableComponent* Point, FGameplayTag InteractionType,
     float RangeTolerance) const
 {
-    if (!IsValid(TargetActor) || !GetOwner()) return EInteractionResult::Failed;
-    if (Distance > InteractionRange * RangeTolerance) return EInteractionResult::OutOfRange;
-    if (!Interactable || !Interactable->IsEnabled()) return EInteractionResult::Failed;   // FindComponentByClass
-    if (!Interactable->CanInteract(GetOwner(), MakeContext(...))) return EInteractionResult::NotAllowed;
+    if (!IsValid(Point) || !Point->GetOwner() || !GetOwner()) return EInteractionResult::Failed;   // the point resolves
+    if (Distance(GetOwner()->GetActorLocation(), Point->GetInteractionLocation()) > InteractionRange * RangeTolerance)
+        return EInteractionResult::OutOfRange;
+    if (!Point->IsEnabled()) return EInteractionResult::Failed;
+    if (!Point->CanInteract(GetOwner(), MakeContext(Point, InteractionType))) return EInteractionResult::NotAllowed;
     return EInteractionResult::Success;
 }
 
-void UInteractionComponent::ServerRPC_RequestInteract_Implementation(AActor* TargetActor, FGameplayTag InteractionType)
+void UInteractionComponent::ServerRPC_RequestInteract_Implementation(UInteractableComponent* Point, FGameplayTag InteractionType)
 {
-    const EInteractionResult Check = CheckInteraction(TargetActor, InteractionType, 1.1f);   // 10% for latency
+    const EInteractionResult Check = CheckInteraction(Point, InteractionType, 1.1f);   // 10% for latency
     if (Check != EInteractionResult::Success)
     {
-        ClientRPC_InteractionResult(TargetActor, InteractionType, Check);
+        ClientRPC_InteractionResult(Point, InteractionType, Check);
         return;
     }
-    ClientRPC_InteractionResult(TargetActor, InteractionType, GetInteractable(TargetActor)->Interact(GetOwner(), InteractionType));
+    ClientRPC_InteractionResult(Point, InteractionType, Point->Interact(GetOwner(), InteractionType));
 }
 ```
 
 `CheckInteraction` is the one predicate (code review decision D-CR16): the client runs it before it sends (without the
 tolerance), so most refusals never reach the network, and both server RPCs, the instant request and the channeled start,
 run it again (G92 added the channeled start's `CanInteract`). The 10% range tolerance absorbs the
-client being slightly ahead of where the server sees it.
+client being slightly ahead of where the server sees it. It keeps exactly these four checks: the point resolves, it is
+within range measured from the owner's location to the point's place, it is enabled, and its `CanInteract` allows the
+interactor. Sight, the aim cone and the close reach are never in it (see "The Sight Rule"). A point the server cannot
+resolve arrives as null and is answered `Failed`; a channeling client ends its channel on any answer whose point is
+null.
+
+Tests: `Interaction.Points.*` (the place, two points on one actor, the server's range to the point, an unresolved
+point, a request by actor, a point that moves, the prompt's clamp) and `Interaction.Targeting.*` (aim against nearness,
+the close reach, the stick, priority, ties, the angle, a detection pass, sight, a target that dies); the POI
+interactables through a whole pass in `VoxelWorlds.POI.InteractionDetection`.
 
 ### World Item Replication
 
