@@ -7,6 +7,7 @@
 #include "InteractionPromptWidget.generated.h"
 
 class UBorder;
+class UInteractableComponent;
 class UHorizontalBox;
 class UImage;
 class UTextBlock;
@@ -62,9 +63,12 @@ public:
 
 	// --- API ---
 
-	/** Show the prompt for the given interactable actor. Reads interaction options for text. */
+	/**
+	 * Show the prompt for an interaction point: the text is the first option the point offers this player.
+	 * @param Point The point; null, or a point with no option for this player, hides the prompt
+	 */
 	UFUNCTION(BlueprintCallable, Category = "InteractionPrompt")
-	void ShowPromptForActor(AActor* InteractableActor);
+	void ShowPromptForPoint(UInteractableComponent* Point);
 
 	/** Hide the prompt. */
 	UFUNCTION(BlueprintCallable, Category = "InteractionPrompt")

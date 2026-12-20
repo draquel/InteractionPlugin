@@ -141,6 +141,13 @@ public:
 	TFunction<EInteractionResult(AActor* Interactor, FGameplayTag InteractionType)> InteractionHandler;
 
 	/**
+	 * Optional C++ hook that refuses one interactor (a seat that is taken, a door only its owner opens). CanInteract()
+	 * asks it after its own checks, on every machine that asks: the client's detection (a refused point is no target and
+	 * shows no prompt) and both machines' request check (NotAllowed). Set by the owning actor.
+	 */
+	TFunction<bool(AActor* Interactor, const FInteractionContext& Context)> CanInteractHandler;
+
+	/**
 	 * Optional C++ hook that tailors the options to one interactor (e.g. "Light torch" only for someone carrying a
 	 * flame). Applied by GetInteractionOptions() to a copy of InteractionOptions. Set by the owning actor.
 	 */

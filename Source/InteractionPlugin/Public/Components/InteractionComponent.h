@@ -5,6 +5,7 @@
 #include "GameplayTagContainer.h"
 #include "Types/CGFCommonEnums.h"
 #include "Types/CGFInteractionTypes.h"
+#include "Types/InteractionTargeting.h"
 #include "InteractionComponent.generated.h"
 
 class AController;
@@ -25,9 +26,9 @@ enum class EChanneledState : uint8
 };
 
 /**
- * Drives interaction detection, targeting, scoring, and execution.
- * Attach to the player pawn. Detection runs on local client only;
- * interactions are server-authoritative via RPCs.
+ * Drives interaction detection, targeting and execution. Attach to the player pawn. What it targets and requests is an
+ * interaction point (one UInteractableComponent; an actor may carry several): among the points in reach, the one nearest
+ * the centre of the view (D296). Detection runs on the local client only; interactions are server-authoritative via RPCs.
  */
 UCLASS(BlueprintType, ClassGroup = "Interaction", meta = (BlueprintSpawnableComponent))
 class INTERACTIONPLUGIN_API UInteractionComponent : public UActorComponent
@@ -41,7 +42,7 @@ public:
 	// Configuration
 	// -----------------------------------------------------------------------
 
-	/** Maximum detection and interaction range */
+	/** Maximum detection and interaction range, from the owner to a point's place */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Interaction|Config")
 	float InteractionRange = 1000.0f;
 
@@ -53,15 +54,9 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Instanced, Category = "Interaction|Config")
 	TObjectPtr<UInteractionDetectionStrategy> DetectionStrategy;
 
-	/** Scoring weights */
-	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Interaction|Scoring")
-	float DistanceWeight = 0.4f;
-
-	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Interaction|Scoring")
-	float AngleWeight = 0.4f;
-
-	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Interaction|Scoring")
-	float PriorityWeight = 0.2f;
+	/** The numbers of the aim-first choice among the points in reach: the cone, the close reach, the stick margins, the sight slack */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Interaction|Targeting")
+	FInteractionTargetingSettings Targeting;
 
 	/** How far the player can move before a channeled interaction is cancelled */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Interaction|Channeling")
@@ -78,11 +73,13 @@ public:
 	// State (read-only from Blueprint)
 	// -----------------------------------------------------------------------
 
+	/** The points in reach as of the last detection pass: enabled, allowing this interactor, within range, and seen */
 	UPROPERTY(BlueprintReadOnly, Category = "Interaction|State")
-	TArray<TObjectPtr<AActor>> NearbyInteractables;
+	TArray<TObjectPtr<UInteractableComponent>> NearbyInteractables;
 
+	/** The point the interact key would use: the choice among NearbyInteractables */
 	UPROPERTY(BlueprintReadOnly, Category = "Interaction|State")
-	TWeakObjectPtr<AActor> CurrentBestTarget;
+	TWeakObjectPtr<UInteractableComponent> CurrentBestTarget;
 
 	UPROPERTY(BlueprintReadOnly, Category = "Interaction|State")
 	EChanneledState ChanneledState = EChanneledState::Idle;
@@ -98,33 +95,96 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Interaction")
 	EInteractionResult TryInteract(FGameplayTag InteractionType);
 
-	/** Attempt an instant interaction with a specific target */
+	/**
+	 * Attempt an instant interaction with one point: the request check, then the interaction (here with authority, else
+	 * a request to the server).
+	 * @param Point           The point
+	 * @param InteractionType One of the options it offers (invalid = its first)
+	 * @return Success or the handler's result with authority; InProgress when the request went to the server; Failed when
+	 *         the check refused (no point, out of range, disabled, not allowed)
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Interaction")
+	EInteractionResult TryInteractWithPoint(UInteractableComponent* Point, FGameplayTag InteractionType);
+
+	/**
+	 * Attempt an instant interaction with an actor, for scripts and server code that name an actor: the point FindPointOn
+	 * gives, then TryInteractWithPoint. No cone, no sight and no close reach apply; the request check does.
+	 * @param TargetActor     The actor
+	 * @param InteractionType One of the options the point offers (invalid = its first)
+	 * @return As TryInteractWithPoint; Failed when the actor has no enabled point
+	 */
 	UFUNCTION(BlueprintCallable, Category = "Interaction")
 	EInteractionResult TryInteractWith(AActor* TargetActor, FGameplayTag InteractionType);
 
 	/**
-	 * Start a channeled interaction. The server runs the channel and completes it (the interactable's Interact runs there
-	 * only); the owning client runs a copy for OnChanneledProgress and finishes when the server's result arrives (G92).
-	 * @param Target          The interactable actor
-	 * @param InteractionType One of the options it offers (invalid = its first)
-	 * @param Duration        Seconds to channel; an option with bRequiresHold is never shorter than its HoldDuration
-	 * @return InProgress when the channel started; Failed (already channeling, no such option, no duration), OutOfRange
-	 *         or NotAllowed (the interactable refuses) otherwise
+	 * The point of an actor a request by actor uses.
+	 * @param TargetActor The actor
+	 * @return Among its enabled points, the one with the smallest angle from this interactor's view (ties: the nearer,
+	 *         then the name); null when it has none
 	 */
 	UFUNCTION(BlueprintCallable, Category = "Interaction")
-	EInteractionResult StartChanneledInteraction(AActor* Target, FGameplayTag InteractionType, float Duration);
+	UInteractableComponent* FindPointOn(AActor* TargetActor) const;
+
+	/** @return The current target's owner, or null */
+	UFUNCTION(BlueprintCallable, BlueprintPure, Category = "Interaction")
+	AActor* GetCurrentTargetActor() const;
+
+	/**
+	 * Run one detection pass now (the timer runs the same pass): after a teleport, or from a test or a script. Does
+	 * nothing for a pawn another machine controls: the server never detects.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Interaction")
+	void RefreshDetection();
+
+	/**
+	 * Start a channeled interaction. The server runs the channel and completes it (the interactable's Interact runs there
+	 * only); the owning client runs a copy for OnChanneledProgress and finishes when the server's result arrives (G92).
+	 * @param Point           The point
+	 * @param InteractionType One of the options it offers (invalid = its first)
+	 * @param Duration        Seconds to channel; an option with bRequiresHold is never shorter than its HoldDuration
+	 * @return InProgress when the channel started; Failed (already channeling, no point, no such option, no duration),
+	 *         OutOfRange or NotAllowed (the interactable refuses) otherwise
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Interaction")
+	EInteractionResult StartChanneledInteraction(UInteractableComponent* Point, FGameplayTag InteractionType, float Duration);
 
 	/** Cancel an in-progress channeled interaction */
 	UFUNCTION(BlueprintCallable, Category = "Interaction")
 	void CancelChanneledInteraction();
 
 	// -----------------------------------------------------------------------
-	// Scoring (overridable)
+	// Targeting
 	// -----------------------------------------------------------------------
 
-	/** Score a candidate for targeting priority. Higher = better. */
-	UFUNCTION(BlueprintNativeEvent, Category = "Interaction|Scoring")
-	float ScoreCandidate(AActor* Candidate) const;
+	/**
+	 * Score a point in reach; higher is better. The score orders the points inside the aim cone and nothing else (the
+	 * cone tests the angle itself, and nearness decides when the cone is empty). Overridable: a game may prefer quest
+	 * objects. Default: InteractionTargeting::DefaultScore, the point's angle off the view's centre with
+	 * Targeting.PriorityDegrees taken off for each step of its InteractionPriority, negated.
+	 */
+	UFUNCTION(BlueprintNativeEvent, Category = "Interaction|Targeting")
+	float ScoreCandidate(UInteractableComponent* Point) const;
+
+	/**
+	 * Whether the world stands between this interactor and a point: a trace on the Visibility channel from the pawn's
+	 * view location (the owner's location for an owner that is no pawn) to the point's place. The interactor, what is
+	 * attached to it and the point's owner are ignored; a pawn or an actor with an interactable in the way is passed
+	 * through; any other blocking hit hides the point unless it lies within Targeting.SightSlack of the point's owner's
+	 * colliding bounds (of the point, for an owner with none). Part of choosing a target on the client only: the request
+	 * check has no sight rule.
+	 * @param Point The point
+	 * @return True when nothing hides it
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Interaction|Targeting")
+	bool CanSeePoint(const UInteractableComponent* Point) const;
+
+	/**
+	 * The view the choice measures angles from.
+	 * @param OutLocation  The player's camera location; the owner's location with no player
+	 * @param OutDirection The camera's direction; the owner's forward vector with no player
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Interaction|Targeting")
+	void GetTargetingView(FVector& OutLocation, FVector& OutDirection) const;
 
 	// -----------------------------------------------------------------------
 	// Events
@@ -180,9 +240,12 @@ private:
 
 	/**
 	 * Make Target the current best target: unhook the previous target's options-changed event, hook the new one's,
-	 * and broadcast lost / found. Null clears the target.
+	 * and broadcast lost / found. Null clears the target. A previous target that was destroyed is lost with no point.
 	 */
-	void SetBestTarget(AActor* Target);
+	void SetBestTarget(UInteractableComponent* Target);
+
+	/** There was a target at the last SetBestTarget: tells a target that was destroyed (the weak pointer went null) from none. */
+	bool bHasTarget = false;
 
 	/** The current target's options changed (its text, its enabled state): re-announce it so prompts refresh. */
 	UFUNCTION()
@@ -195,7 +258,7 @@ private:
 	// Channeled interaction state
 	// -----------------------------------------------------------------------
 
-	TWeakObjectPtr<AActor> ChanneledTarget;
+	TWeakObjectPtr<UInteractableComponent> ChanneledTarget;
 	FGameplayTag ChanneledInteractionType;
 	float ChanneledDuration = 0.0f;
 	float ChanneledElapsed = 0.0f;
@@ -205,16 +268,16 @@ private:
 	/** Authority: run the interactable's Interact, broadcast, and tell a remote owner the result. */
 	void CompleteChanneledInteraction();
 	/** Enter the Channeling state (both machines) and make sure the component ticks. */
-	void BeginChannel(AActor* Target, FGameplayTag InteractionType, float Duration);
+	void BeginChannel(UInteractableComponent* Point, FGameplayTag InteractionType, float Duration);
 	/** Back to Idle with no target and no progress. */
 	void EndChannel();
 
 	/**
 	 * The channel length for an option: the requested Duration, never shorter than the option's HoldDuration when it
 	 * requires a hold, so a client cannot shorten a hold. Both machines use it.
-	 * @return The duration, or 0 when the target does not offer the option (or there is no duration)
+	 * @return The duration, or 0 when the point does not offer the option (or there is no point or no duration)
 	 */
-	float ResolveChannelDuration(AActor* TargetActor, FGameplayTag InteractionType, float Duration) const;
+	float ResolveChannelDuration(const UInteractableComponent* Point, FGameplayTag InteractionType, float Duration) const;
 
 	/** The owner is a pawn or controller driven from another machine: results go to it by ClientRPC_InteractionResult. */
 	bool IsRemotelyControlled() const;
@@ -223,11 +286,13 @@ private:
 	// Server RPCs
 	// -----------------------------------------------------------------------
 
-	UFUNCTION(Server, Reliable)
-	void ServerRPC_RequestInteract(AActor* TargetActor, FGameplayTag InteractionType);
+	// A point that does not resolve on the receiving machine arrives as null: the request is refused as Failed.
 
 	UFUNCTION(Server, Reliable)
-	void ServerRPC_StartChanneledInteraction(AActor* Target, FGameplayTag InteractionType, float Duration);
+	void ServerRPC_RequestInteract(UInteractableComponent* Point, FGameplayTag InteractionType);
+
+	UFUNCTION(Server, Reliable)
+	void ServerRPC_StartChanneledInteraction(UInteractableComponent* Point, FGameplayTag InteractionType, float Duration);
 
 	UFUNCTION(Server, Reliable)
 	void ServerRPC_CancelChanneledInteraction();
@@ -237,7 +302,7 @@ private:
 	// -----------------------------------------------------------------------
 
 	UFUNCTION(Client, Reliable)
-	void ClientRPC_InteractionResult(AActor* TargetActor, FGameplayTag InteractionType, EInteractionResult Result);
+	void ClientRPC_InteractionResult(UInteractableComponent* Point, FGameplayTag InteractionType, EInteractionResult Result);
 
 	// -----------------------------------------------------------------------
 	// Validation helpers (shared client/server)
@@ -245,13 +310,12 @@ private:
 
 	/**
 	 * The one interaction predicate (D-CR16): the client's pre-check (RangeTolerance 1) and both server RPCs (1.1, for
-	 * latency) run it. The target is valid, within range, has an enabled interactable, and that interactable's
-	 * CanInteract allows the interactor.
-	 * @return Success; Failed (no target or interactable, or it is disabled), OutOfRange, NotAllowed
+	 * latency) run it. The point resolves, its place is within range of the owner, it is enabled, and its CanInteract
+	 * allows the interactor. Sight, the cone and the close reach are no part of it: they choose a target on the client.
+	 * @return Success; Failed (no point, or it is disabled), OutOfRange, NotAllowed
 	 */
-	EInteractionResult CheckInteraction(AActor* TargetActor, FGameplayTag InteractionType, float RangeTolerance = 1.0f) const;
-	UInteractableComponent* GetInteractable(AActor* Actor) const;
+	EInteractionResult CheckInteraction(const UInteractableComponent* Point, FGameplayTag InteractionType, float RangeTolerance = 1.0f) const;
 
-	/** Build interaction context for the given target */
-	FInteractionContext MakeContext(AActor* TargetActor, FGameplayTag InteractionType) const;
+	/** Build the interaction context for a point: its owner, its place and the distance to it. */
+	FInteractionContext MakeContext(const UInteractableComponent* Point, FGameplayTag InteractionType) const;
 };

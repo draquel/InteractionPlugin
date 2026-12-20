@@ -74,7 +74,11 @@ void UInteractableComponent::NotifyOptionsChanged()
 
 bool UInteractableComponent::CanInteract(AActor* Interactor, const FInteractionContext& Context) const
 {
-	return bIsEnabled && Interactor != nullptr;
+	if (!bIsEnabled || Interactor == nullptr)
+	{
+		return false;
+	}
+	return !CanInteractHandler || CanInteractHandler(Interactor, Context);
 }
 
 EInteractionResult UInteractableComponent::Interact(AActor* Interactor, FGameplayTag InteractionType)

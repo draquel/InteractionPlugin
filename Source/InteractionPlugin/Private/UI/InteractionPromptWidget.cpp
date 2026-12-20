@@ -104,24 +104,16 @@ void UInteractionPromptWidget::BuildWidgetTree()
 	}
 }
 
-void UInteractionPromptWidget::ShowPromptForActor(AActor* InteractableActor)
+void UInteractionPromptWidget::ShowPromptForPoint(UInteractableComponent* Point)
 {
-	if (!InteractableActor)
-	{
-		HidePrompt();
-		return;
-	}
-
-	// Read interaction options from the interactable component
-	UInteractableComponent* Interactable = InteractableActor->FindComponentByClass<UInteractableComponent>();
-	if (!Interactable)
+	if (!Point)
 	{
 		HidePrompt();
 		return;
 	}
 
 	// Options for THIS player (the interactable may tailor them, e.g. a torch needs a flame to light).
-	const TArray<FInteractionOption> Options = Interactable->GetInteractionOptions(GetOwningPlayerPawn());
+	const TArray<FInteractionOption> Options = Point->GetInteractionOptions(GetOwningPlayerPawn());
 	if (Options.Num() == 0)
 	{
 		HidePrompt();

@@ -1,5 +1,8 @@
 #include "Misc/AutomationTest.h"
 #include "Components/InteractableComponent.h"
+#include "Components/InteractionComponent.h"
+#include "GameFramework/Pawn.h"
+#include "InteractionTestHelpers.h"
 #include "Types/InteractionTargeting.h"
 #include "UObject/Package.h"
 
@@ -171,6 +174,223 @@ bool FInteractionTargetingAngleTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("A point at the view's own location is 180 degrees, not NaN"), FMath::IsFinite(AtView) && FMath::IsNearlyEqual(AtView, 180.0f, 0.01f));
 	const float NoDirection = InteractionTargeting::AngleTo(View, FVector::ZeroVector, View + FVector(300.0, 0.0, 0.0));
 	TestTrue(TEXT("A view with no direction is 180 degrees, not NaN"), FMath::IsFinite(NoDirection) && FMath::IsNearlyEqual(NoDirection, 180.0f, 0.01f));
+	return true;
+}
+
+namespace InteractionTargetingTestHelpers
+{
+	using namespace InteractionTestHelpers;
+
+	/** An actor at Location with the engine's blocking cube at its root and one point (at the cube's centre) with a Use option. */
+	UInteractableComponent* SpawnCubeTarget(UWorld* World, const FVector& Location, int32& Calls, AActor*& OutActor)
+	{
+		UInteractableComponent* Point = SpawnWith<UInteractableComponent>(World, Location, false, OutActor);
+		AddBlockingCube(OutActor, FVector::ZeroVector);
+		GiveUseOption(Point, Calls);
+		return Point;
+	}
+
+	/** A blocking slab 10 uu thick whose face toward -X is at FaceX, 300 uu wide and tall, with no interactable. */
+	AActor* SpawnSlab(UWorld* World, double FaceX)
+	{
+		AActor* Slab = nullptr;
+		SpawnWith<USceneComponent>(World, FVector(FaceX + 5.0, 0.0, 0.0), false, Slab);
+		AddBlockingCube(Slab, FVector::ZeroVector, FVector(0.1, 3.0, 3.0));
+		return Slab;
+	}
+}
+
+// ---------------------------------------------------------------------------
+// A detection pass through the component: the interactor has no player, so its view is its own place and forward vector.
+// Of the points in reach the one it faces is the target, although another is much nearer.
+// ---------------------------------------------------------------------------
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FInteractionTargetingDetectionTest,
+	"Interaction.Targeting.Detection",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FInteractionTargetingDetectionTest::RunTest(const FString& Parameters)
+{
+	using namespace InteractionTargetingTestHelpers;
+	if (!TestNotNull(TEXT("The engine's cube mesh"), LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube"))))
+	{
+		return true;
+	}
+	FWorldScope Scope(TEXT("InteractionTargetingDetectionTest"));
+	UWorld* World = Scope.World;
+	AActor* Player = nullptr;
+	UInteractionComponent* Interaction = SpawnInteractor(World, FVector::ZeroVector, false, Player, 400.0f);
+	UInteractionEventRecorder* Events = Record(Interaction);
+
+	int32 Calls = 0;
+	AActor* AheadActor = nullptr;
+	AActor* SideActor = nullptr;
+	UInteractableComponent* Ahead = SpawnCubeTarget(World, FVector(350.0, 0.0, 0.0), Calls, AheadActor);
+	// 120 uu away, 80 degrees off the forward vector.
+	UInteractableComponent* Side = SpawnCubeTarget(World, FVector(20.8, 118.2, 0.0), Calls, SideActor);
+
+	Interaction->RefreshDetection();
+	TestTrue(TEXT("Both points are in reach"), Interaction->NearbyInteractables.Contains(Ahead) && Interaction->NearbyInteractables.Contains(Side));
+	TestTrue(TEXT("The point faced is the target, although the other is nearer"), Interaction->CurrentBestTarget.Get() == Ahead);
+	TestTrue(TEXT("One found event, for the point faced"), Events->Found.Num() == 1 && Events->Found[0].Get() == Ahead && Events->Lost.Num() == 0);
+
+	// The nearer one 30 degrees off and 100 uu away: just outside the cone, so aim still decides.
+	SideActor->SetActorLocation(FVector(86.6, 50.0, 0.0));
+	Interaction->RefreshDetection();
+	TestTrue(TEXT("A nearer point 30 degrees off does not take the target"), Interaction->CurrentBestTarget.Get() == Ahead);
+	TestEqual(TEXT("No event for an unchanged target"), Events->Found.Num() + Events->Lost.Num(), 1);
+
+	// Nothing faced: the nearest point within the close reach.
+	AheadActor->SetActorLocation(FVector(0.0, -350.0, 0.0));
+	Interaction->RefreshDetection();
+	TestTrue(TEXT("With nothing in the cone the point within arm's reach is the target"), Interaction->CurrentBestTarget.Get() == Side);
+	TestTrue(TEXT("Lost the one, found the other"), Events->Lost.Num() == 1 && Events->Lost[0].Get() == Ahead && Events->Found.Num() == 2 && Events->Found[1].Get() == Side);
+
+	// The interact key takes the current target.
+	TestEqual(TEXT("TryInteract uses the target"), static_cast<int32>(Interaction->TryInteract(CGFGameplayTags::Interaction_Type_Use)), static_cast<int32>(EInteractionResult::Success));
+	TestEqual(TEXT("One handler ran"), Calls, 1);
+
+	// A point beyond the range is not in reach, whatever detection's shapes overlap.
+	SideActor->SetActorLocation(FVector(430.0, 0.0, 0.0));
+	Interaction->RefreshDetection();
+	TestFalse(TEXT("A point 430 uu away is not in reach at range 400"), Interaction->NearbyInteractables.Contains(Side));
+	return true;
+}
+
+// ---------------------------------------------------------------------------
+// Only the world hides a point: a wall does; the point's own actor, a pawn and another interactable do not; and a hit
+// within the slack of the point's owner's bounds (a body that belongs to another actor) does not.
+// ---------------------------------------------------------------------------
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FInteractionTargetingSightTest,
+	"Interaction.Targeting.Sight",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FInteractionTargetingSightTest::RunTest(const FString& Parameters)
+{
+	using namespace InteractionTargetingTestHelpers;
+	if (!TestNotNull(TEXT("The engine's cube mesh"), LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube"))))
+	{
+		return true;
+	}
+	FWorldScope Scope(TEXT("InteractionTargetingSightTest"));
+	UWorld* World = Scope.World;
+	AActor* Player = nullptr;
+	UInteractionComponent* Interaction = SpawnInteractor(World, FVector::ZeroVector, false, Player, 400.0f);
+	int32 Calls = 0;
+	AActor* TargetActor = nullptr;
+	// The target's cube spans x 250 to 350; its point is the cube's centre, so its own cube is between the eyes and it.
+	UInteractableComponent* Target = SpawnCubeTarget(World, FVector(300.0, 0.0, 0.0), Calls, TargetActor);
+	auto InReach = [Interaction, Target]()
+	{
+		Interaction->RefreshDetection();
+		return Interaction->NearbyInteractables.Contains(Target);
+	};
+
+	TestTrue(TEXT("The point's own blocking cube does not hide it"), Interaction->CanSeePoint(Target) && InReach());
+
+	AActor* Wall = SpawnSlab(World, 150.0);
+	TestFalse(TEXT("A wall between hides the point"), Interaction->CanSeePoint(Target));
+	TestFalse(TEXT("A hidden point is not in reach"), InReach());
+	TestNull(TEXT("And is no target"), Interaction->CurrentBestTarget.Get());
+	World->DestroyActor(Wall);
+	TestTrue(TEXT("The wall gone, the point is seen again"), InReach());
+
+	// A pawn in the way.
+	APawn* Pawn = World->SpawnActor<APawn>(FVector(150.0, 0.0, 0.0), FRotator::ZeroRotator);
+	USceneComponent* PawnRoot = NewObject<USceneComponent>(Pawn, TEXT("Root"));
+	Pawn->SetRootComponent(PawnRoot);
+	PawnRoot->RegisterComponent();
+	Pawn->SetActorLocation(FVector(150.0, 0.0, 0.0));
+	AddBlockingCube(Pawn, FVector::ZeroVector);
+	TestTrue(TEXT("A pawn between does not hide the point"), Interaction->CanSeePoint(Target) && InReach());
+	World->DestroyActor(Pawn);
+
+	// Another interactable in the way.
+	int32 OtherCalls = 0;
+	AActor* OtherActor = nullptr;
+	SpawnCubeTarget(World, FVector(150.0, 0.0, 0.0), OtherCalls, OtherActor);
+	TestTrue(TEXT("Another interactable between does not hide the point"), Interaction->CanSeePoint(Target) && InReach());
+	// A pawn and an interactable and then a wall: the trace goes on past the first two and stops at the wall.
+	AActor* WallBehind = SpawnSlab(World, 215.0);
+	TestFalse(TEXT("A wall behind what the trace skips still hides the point"), Interaction->CanSeePoint(Target));
+	World->DestroyActor(WallBehind);
+	World->DestroyActor(OtherActor);
+
+	// A body that belongs to another actor: a blocking face 15 uu outside the owner's bounds is within the 20 uu slack.
+	AActor* Near = SpawnSlab(World, 235.0);
+	TestTrue(TEXT("A blocking face 15 uu outside the owner's bounds does not hide the point"), Interaction->CanSeePoint(Target) && InReach());
+	World->DestroyActor(Near);
+	AActor* Clear = SpawnSlab(World, 210.0);
+	TestFalse(TEXT("A blocking face 40 uu outside the owner's bounds hides the point"), Interaction->CanSeePoint(Target));
+	World->DestroyActor(Clear);
+
+	// An owner with no colliding component: the slack is a ball round the point.
+	AActor* BareActor = nullptr;
+	UInteractableComponent* Bare = SpawnWith<UInteractableComponent>(World, FVector(0.0, 300.0, 0.0), false, BareActor);
+	TestTrue(TEXT("A point with nothing in the way is seen"), Interaction->CanSeePoint(Bare));
+	AActor* BareNear = nullptr;
+	SpawnWith<USceneComponent>(World, FVector(0.0, 290.0, 0.0), false, BareNear);
+	AddBlockingCube(BareNear, FVector::ZeroVector, FVector(3.0, 0.1, 3.0));
+	TestTrue(TEXT("A blocking face 15 uu before a point with no bounds does not hide it"), Interaction->CanSeePoint(Bare));
+	BareNear->SetActorLocation(FVector(0.0, 265.0, 0.0));
+	TestFalse(TEXT("A blocking face 40 uu before it does"), Interaction->CanSeePoint(Bare));
+	TestFalse(TEXT("No point is not seen"), Interaction->CanSeePoint(nullptr));
+	return true;
+}
+
+// ---------------------------------------------------------------------------
+// The target dies or is disabled while it is the target: one lost event (with no point when the component is gone), and
+// the pass goes on to the next target.
+// ---------------------------------------------------------------------------
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FInteractionTargetingTargetDiesTest,
+	"Interaction.Targeting.TargetDies",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FInteractionTargetingTargetDiesTest::RunTest(const FString& Parameters)
+{
+	using namespace InteractionTargetingTestHelpers;
+	if (!TestNotNull(TEXT("The engine's cube mesh"), LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube"))))
+	{
+		return true;
+	}
+	FWorldScope Scope(TEXT("InteractionTargetingTargetDiesTest"));
+	UWorld* World = Scope.World;
+	AActor* Player = nullptr;
+	UInteractionComponent* Interaction = SpawnInteractor(World, FVector::ZeroVector, false, Player, 400.0f);
+	UInteractionEventRecorder* Events = Record(Interaction);
+	int32 Calls = 0;
+	AActor* FirstActor = nullptr;
+	AActor* SecondActor = nullptr;
+	UInteractableComponent* First = SpawnCubeTarget(World, FVector(300.0, 0.0, 0.0), Calls, FirstActor);
+	// 18 degrees off: in the cone, behind the first in the choice.
+	UInteractableComponent* Second = SpawnCubeTarget(World, FVector(300.0, 100.0, 0.0), Calls, SecondActor);
+
+	Interaction->RefreshDetection();
+	TestTrue(TEXT("The first point is the target"), Interaction->CurrentBestTarget.Get() == First && Events->Found.Num() == 1);
+
+	// Its actor is destroyed (another player picked the item up).
+	World->DestroyActor(FirstActor);
+	TestEqual(TEXT("TryInteract with a dead target is Failed"), static_cast<int32>(Interaction->TryInteract(CGFGameplayTags::Interaction_Type_Use)), static_cast<int32>(EInteractionResult::Failed));
+	Interaction->RefreshDetection();
+	TestTrue(TEXT("One lost event, with no point"), Events->Lost.Num() == 1 && Events->LostWithoutPoint == 1);
+	TestTrue(TEXT("The next point is the target, with one found event"), Interaction->CurrentBestTarget.Get() == Second && Events->Found.Num() == 2 && Events->Found[1].Get() == Second);
+	Interaction->RefreshDetection();
+	TestEqual(TEXT("A further pass fires nothing"), Events->Lost.Num() + Events->Found.Num(), 3);
+
+	// The target is disabled.
+	Second->bIsEnabled = false;
+	Interaction->RefreshDetection();
+	TestTrue(TEXT("One lost event carrying the point"), Events->Lost.Num() == 2 && Events->Lost[1].Get() == Second && Events->LostWithoutPoint == 1);
+	TestNull(TEXT("No target is left"), Interaction->CurrentBestTarget.Get());
+
+	// The only target destroyed: the lost event still fires, once.
+	Second->bIsEnabled = true;
+	Interaction->RefreshDetection();
+	TestTrue(TEXT("Enabled again it is the target"), Interaction->CurrentBestTarget.Get() == Second);
+	World->DestroyActor(SecondActor);
+	Interaction->RefreshDetection();
+	Interaction->RefreshDetection();
+	TestTrue(TEXT("The last target destroyed: one more lost event with no point, and no target"),
+		Events->Lost.Num() == 3 && Events->LostWithoutPoint == 2 && Interaction->CurrentBestTarget.Get() == nullptr);
 	return true;
 }
 
