@@ -2,6 +2,7 @@
 #include "Components/InteractableComponent.h"
 #include "Components/InteractionComponent.h"
 #include "InteractionTestHelpers.h"
+#include "UI/InteractionPromptWidget.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -62,6 +63,30 @@ bool FInteractionPointsPlaceTest::RunTest(const FString& Parameters)
 	// Read live: the owner moved, the place moved with it.
 	Boxed->SetActorLocation(FVector(2000.0, 0.0, 0.0));
 	TestPlace(TEXT("The owner moved"), BoxedPoint->GetInteractionLocation(), FVector(2000.0, 0.0, 200.0));
+	return true;
+}
+
+// ---------------------------------------------------------------------------
+// The prompt's place on screen stays a padding inside the viewport, whatever the point projects to.
+// ---------------------------------------------------------------------------
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FInteractionPointsPromptClampTest,
+	"Interaction.Points.PromptClamp",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FInteractionPointsPromptClampTest::RunTest(const FString& Parameters)
+{
+	const FVector2D Viewport(1920.0, 1080.0);
+	TestEqual(TEXT("A place inside the viewport is unchanged"),
+		UInteractionPromptWidget::ClampToViewport(FVector2D(960.0, 540.0), Viewport, 64.0f), FVector2D(960.0, 540.0));
+	TestEqual(TEXT("A place off two edges comes back to the padding"),
+		UInteractionPromptWidget::ClampToViewport(FVector2D(-50.0, 2000.0), Viewport, 64.0f), FVector2D(64.0, 1016.0));
+	TestEqual(TEXT("A place on the padding stays"),
+		UInteractionPromptWidget::ClampToViewport(FVector2D(1856.0, 64.0), Viewport, 64.0f), FVector2D(1856.0, 64.0));
+	const FVector2D Small(100.0, 100.0);
+	TestEqual(TEXT("A viewport smaller than twice the padding gives its centre"),
+		UInteractionPromptWidget::ClampToViewport(FVector2D(960.0, 540.0), Small, 64.0f), FVector2D(50.0, 50.0));
+	TestEqual(TEXT("And for a place off its other corner"),
+		UInteractionPromptWidget::ClampToViewport(FVector2D(-500.0, -500.0), Small, 64.0f), FVector2D(50.0, 50.0));
 	return true;
 }
 
