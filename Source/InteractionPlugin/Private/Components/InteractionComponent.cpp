@@ -1,5 +1,6 @@
 #include "Components/InteractionComponent.h"
 #include "InteractionPlugin.h"
+#include "InteractionDebug.h"
 #include "Components/InteractableComponent.h"
 #include "Detection/InteractionDetectionStrategy.h"
 #include "Engine/World.h"
@@ -124,6 +125,11 @@ void UInteractionComponent::TickDetection()
 	GetTargetingView(ViewLocation, ViewDirection);
 	const FVector OwnerLocation = Owner->GetActorLocation();
 
+#if !UE_BUILD_SHIPPING
+	const bool bDraw = InteractionDebug::IsDrawing();
+	TArray<InteractionDebug::FPointRecord> DebugPoints;
+#endif
+
 	NearbyInteractables.Reset();
 	TArray<FInteractionCandidate> Candidates;
 	TInlineComponentArray<UInteractableComponent*> Points;
@@ -136,20 +142,34 @@ void UInteractionComponent::TickDetection()
 		Actor->GetComponents(Points);
 		for (UInteractableComponent* Point : Points)
 		{
-			if (!Point->IsEnabled())
-			{
-				continue;
-			}
 			const FVector Place = Point->GetInteractionLocation();
 			const float Distance = static_cast<float>(FVector::Dist(OwnerLocation, Place));
-			if (Distance > InteractionRange || !Point->CanInteract(Owner, MakeContext(Point, FGameplayTag())) || !CanSeePoint(Point))
+			const float Angle = InteractionTargeting::AngleTo(ViewLocation, ViewDirection, Place);
+			const bool bWithinRange = Point->IsEnabled() && Distance <= InteractionRange
+				&& Point->CanInteract(Owner, MakeContext(Point, FGameplayTag()));
+			FVector BlockedAt = FVector::ZeroVector;
+			const bool bSeen = bWithinRange && TraceSight(Point, &BlockedAt);
+#if !UE_BUILD_SHIPPING
+			if (bDraw)
+			{
+				InteractionDebug::FPointRecord& Record = DebugPoints.AddDefaulted_GetRef();
+				Record.Point = Point;
+				Record.Place = Place;
+				Record.AngleDegrees = Angle;
+				Record.Distance = Distance;
+				Record.bWithinRange = bWithinRange;
+				Record.bSeen = bSeen;
+				Record.BlockedAt = BlockedAt;
+			}
+#endif
+			if (!bSeen)
 			{
 				continue;
 			}
 			NearbyInteractables.Add(Point);
 			FInteractionCandidate& Candidate = Candidates.AddDefaulted_GetRef();
 			Candidate.Point = Point;
-			Candidate.AngleDegrees = InteractionTargeting::AngleTo(ViewLocation, ViewDirection, Place);
+			Candidate.AngleDegrees = Angle;
 			Candidate.Distance = Distance;
 			Candidate.Score = ScoreCandidate(Point);
 			Candidate.SortKey = Point->GetPathName();
@@ -166,6 +186,13 @@ void UInteractionComponent::TickDetection()
 	{
 		SetBestTarget(Best);
 	}
+
+#if !UE_BUILD_SHIPPING
+	if (bDraw)
+	{
+		InteractionDebug::DrawPass(GetWorld(), GetSightOrigin(), DebugPoints, Best, DetectionTickRate);
+	}
+#endif
 }
 
 void UInteractionComponent::SetBestTarget(UInteractableComponent* Target)
@@ -256,6 +283,22 @@ float UInteractionComponent::ScoreCandidate_Implementation(UInteractableComponen
 
 bool UInteractionComponent::CanSeePoint(const UInteractableComponent* Point) const
 {
+	return TraceSight(Point, nullptr);
+}
+
+FVector UInteractionComponent::GetSightOrigin() const
+{
+	const AActor* Owner = GetOwner();
+	if (!Owner)
+	{
+		return FVector::ZeroVector;
+	}
+	const APawn* Pawn = Cast<APawn>(Owner);
+	return Pawn ? Pawn->GetPawnViewLocation() : Owner->GetActorLocation();
+}
+
+bool UInteractionComponent::TraceSight(const UInteractableComponent* Point, FVector* OutBlockedAt) const
+{
 	const AActor* Owner = GetOwner();
 	const AActor* PointOwner = Point ? Point->GetOwner() : nullptr;
 	const UWorld* World = GetWorld();
@@ -264,9 +307,12 @@ bool UInteractionComponent::CanSeePoint(const UInteractableComponent* Point) con
 		return false;
 	}
 
-	const APawn* Pawn = Cast<APawn>(Owner);
-	const FVector Eyes = Pawn ? Pawn->GetPawnViewLocation() : Owner->GetActorLocation();
+	const FVector Eyes = GetSightOrigin();
 	const FVector Place = Point->GetInteractionLocation();
+	if (OutBlockedAt)
+	{
+		*OutBlockedAt = Eyes;
+	}
 
 	// The interactor, what it carries and the point's own actor never hide the point.
 	FCollisionQueryParams Params(SCENE_QUERY_STAT(InteractionSight), false, Owner);
@@ -293,6 +339,10 @@ bool UInteractionComponent::CanSeePoint(const UInteractableComponent* Point) con
 
 		// The world. A point's body may belong to another actor (a container's mesh, the wall a torch hangs on): a hit
 		// that close to the point's owner is the thing itself, not something in the way.
+		if (OutBlockedAt)
+		{
+			*OutBlockedAt = Hit.ImpactPoint;
+		}
 		const double Slack = Targeting.SightSlack;
 		FBox Bounds(ForceInit);
 		if (Point->GetOwnerCollidingBounds(Bounds))

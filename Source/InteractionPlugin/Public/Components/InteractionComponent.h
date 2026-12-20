@@ -244,6 +244,17 @@ private:
 	 */
 	void SetBestTarget(UInteractableComponent* Target);
 
+	/**
+	 * The sight rule (CanSeePoint is its public form).
+	 * @param Point        The point
+	 * @param OutBlockedAt Where the world blocked the trace, when it did; may be null
+	 * @return True when nothing hides the point
+	 */
+	bool TraceSight(const UInteractableComponent* Point, FVector* OutBlockedAt) const;
+
+	/** Where the sight traces start: the pawn's view location; the owner's location for an owner that is no pawn. */
+	FVector GetSightOrigin() const;
+
 	/** There was a target at the last SetBestTarget: tells a target that was destroyed (the weak pointer went null) from none. */
 	bool bHasTarget = false;
 
