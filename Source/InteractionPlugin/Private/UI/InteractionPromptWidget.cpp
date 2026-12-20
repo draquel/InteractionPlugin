@@ -122,6 +122,7 @@ void UInteractionPromptWidget::ShowPromptForPoint(UInteractableComponent* Point)
 		return;
 	}
 	ShownPoint = Point;
+	bShowsOwnText = false;
 	if (ActionLabel)
 	{
 		const FInteractionOption& FirstOption = Options[0];
@@ -148,7 +149,7 @@ void UInteractionPromptWidget::NativeTick(const FGeometry& MyGeometry, float InD
 	{
 		return;
 	}
-	if (!ShownPoint.IsValid())
+	if (!bShowsOwnText && !ShownPoint.IsValid())
 	{
 		// The point died while it was shown (an item another player picked up).
 		HidePrompt();
@@ -188,9 +189,28 @@ void UInteractionPromptWidget::UpdatePlacement()
 	SetPositionInViewport(Position, false);
 }
 
+void UInteractionPromptWidget::ShowPromptText(const FText& Text)
+{
+	if (Text.IsEmpty())
+	{
+		HidePrompt();
+		return;
+	}
+	ShownPoint.Reset();
+	bShowsOwnText = true;
+	if (ActionLabel)
+	{
+		ActionLabel->SetText(Text);
+	}
+	// With no point, the placement is the fallback place.
+	UpdatePlacement();
+	SetVisibility(ESlateVisibility::HitTestInvisible);
+}
+
 void UInteractionPromptWidget::HidePrompt()
 {
 	ShownPoint.Reset();
+	bShowsOwnText = false;
 	SetVisibility(ESlateVisibility::Collapsed);
 }
 

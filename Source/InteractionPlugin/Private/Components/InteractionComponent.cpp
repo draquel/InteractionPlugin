@@ -6,6 +6,7 @@
 #include "Engine/World.h"
 #include "GameFramework/PlayerController.h"
 #include "GameFramework/Pawn.h"
+#include "Interfaces/CGFInteractionSourceInterface.h"
 #include "Camera/PlayerCameraManager.h"
 #include "TimerManager.h"
 
@@ -790,6 +791,12 @@ EInteractionResult UInteractionComponent::CheckInteraction(const UInteractableCo
 
 	// 4. It allows this interactor
 	if (!Point->CanInteract(GetOwner(), MakeContext(Point, InteractionType)))
+	{
+		return EInteractionResult::NotAllowed;
+	}
+
+	// 5. The owner does not refuse for itself (a seated character interacts with nothing)
+	if (GetOwner()->Implements<UCGFInteractionSourceInterface>() && ICGFInteractionSourceInterface::Execute_IsInteractionRefused(GetOwner()))
 	{
 		return EInteractionResult::NotAllowed;
 	}

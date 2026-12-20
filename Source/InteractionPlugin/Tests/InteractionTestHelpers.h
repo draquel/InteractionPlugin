@@ -16,6 +16,7 @@
 #include "Tags/CGFGameplayTags.h"
 #include "Testing/CGFTestGameInstance.h"
 #include "Testing/InteractionEventRecorder.h"
+#include "Testing/InteractionTestSource.h"
 #include "Types/CGFInteractionTypes.h"
 
 /**
@@ -43,11 +44,12 @@ namespace InteractionTestHelpers
 		}
 	};
 
-	/** An actor with a scene root at Location (a client's own pawn when bRemote: role AutonomousProxy), and the component T registered on it. */
+	/** An actor (of ActorClass) with a scene root at Location (a client's own pawn when bRemote: role AutonomousProxy), and the component T registered on it. */
 	template <typename T>
-	T* SpawnWith(UWorld* World, const FVector& Location, bool bRemote, AActor*& OutActor, const FRotator& Rotation = FRotator::ZeroRotator)
+	T* SpawnWith(UWorld* World, const FVector& Location, bool bRemote, AActor*& OutActor, const FRotator& Rotation = FRotator::ZeroRotator,
+		UClass* ActorClass = AActor::StaticClass())
 	{
-		AActor* Actor = World->SpawnActor<AActor>(Location, Rotation);
+		AActor* Actor = World->SpawnActor<AActor>(ActorClass, Location, Rotation);
 		USceneComponent* Root = NewObject<USceneComponent>(Actor, TEXT("Root"));
 		Actor->SetRootComponent(Root);
 		Root->RegisterComponent();
@@ -102,9 +104,9 @@ namespace InteractionTestHelpers
 
 	/** An interactor: an actor at Location facing Rotation with an interaction component of the given range on the sphere strategy. */
 	inline UInteractionComponent* SpawnInteractor(UWorld* World, const FVector& Location, bool bRemote, AActor*& OutActor,
-		float Range = 400.0f, const FRotator& Rotation = FRotator::ZeroRotator)
+		float Range = 400.0f, const FRotator& Rotation = FRotator::ZeroRotator, UClass* ActorClass = AActor::StaticClass())
 	{
-		UInteractionComponent* Interaction = SpawnWith<UInteractionComponent>(World, Location, bRemote, OutActor, Rotation);
+		UInteractionComponent* Interaction = SpawnWith<UInteractionComponent>(World, Location, bRemote, OutActor, Rotation, ActorClass);
 		Interaction->InteractionRange = Range;
 		Interaction->DetectionStrategy = NewObject<USphereOverlapDetection>(Interaction);
 		return Interaction;
