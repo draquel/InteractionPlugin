@@ -119,7 +119,8 @@ InteractionPlugin/
 
 1. **Detection is client-side, interaction is server-side.** The server never runs detection. Every request is checked
    again on the server (the point resolves, its place is within 1.1 x `InteractionRange` of the owner's location, it is
-   enabled, `CanInteract`) before `Interact` runs. Range is measured to the point's place, never to the actor's origin.
+   enabled, `CanInteract`, and the owner does not refuse for itself: `ICGFInteractionSourceInterface::IsInteractionRefused`,
+   a seated character) before `Interact` runs. An owner that refuses is offered no target either. Range is measured to the point's place, never to the actor's origin.
    Sight, the aim cone and the close reach are the client's way to pick a target and never part of this check: do not
    add them to `CheckInteraction`. Detection runs exactly while the owning pawn is locally controlled, re-checked
    on every controller change: a respawned pawn runs BeginPlay before it is possessed, so a BeginPlay-only check leaves
@@ -170,11 +171,15 @@ PrivateDependencyModuleNames: ItemInventoryPlugin (AWorldItem), UMG, Slate, Slat
 - The debug drawing: `Interaction.Debug.Draw 1` (not in Shipping) draws each pass of the local player: every point of
   the detected actors (green the target, yellow in reach, red out of reach or unseen), its sight line, its angle and
   distance.
+- The detection passes' time is a CSV profile's column, `InteractionPlugin/GameThread/Detection` (ms a frame; G522 was measured
+  with it).
 - Tests in `Source/InteractionPlugin/Tests/`: `Interaction.Points.*` (a point's place, two points on one actor, the
   server's range to the point, an unresolved point, a request by actor, a point that moves, the prompt's clamp),
   `Interaction.Targeting.*` (the choice without a world: aim against nearness, the close reach, the stick, priority,
   ties, the angle; and with one: a detection pass, sight, a target that dies), `Interaction.Flow.LineTraceAndInteract` (the line-trace strategy detects
-  an interactable, `TryInteractWith` runs its handler, a disabled or out-of-range one fails), `Interaction.Channeled.*`
+  an interactable, `TryInteractWith` runs its handler, a disabled or out-of-range one fails), `Interaction.Flow.SourceRefuses`,
+  `.RefusingSourceDetectsNothing` and `.SourceWithoutAnswer` (an owner that refuses for itself: both machines refuse, no
+  target is offered, and an owner without the interface refuses nothing), `Interaction.Channeled.*`
   (simulated server/client in one world with `CGFTesting::FRPCCall`: the server alone runs the handler, at the option's
   hold whatever the client asked; the server's refusals, the client's wait and timeout, cancels on both sides) and
   `Interaction.WorldItem.SnapAlongGravity` (a world item resting along a planet's gravity). VoxelWorldPOI's
