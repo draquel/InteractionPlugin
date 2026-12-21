@@ -9,6 +9,10 @@
 #include "Interfaces/CGFInteractionSourceInterface.h"
 #include "Camera/PlayerCameraManager.h"
 #include "TimerManager.h"
+#include "ProfilingDebugging/CsvProfiler.h"
+
+// A CSV profile's column InteractionPlugin/GameThread/Detection: the detection passes' time in each frame, in ms (G522).
+CSV_DEFINE_CATEGORY(InteractionPlugin, true);
 
 UInteractionComponent::UInteractionComponent()
 {
@@ -110,6 +114,7 @@ void UInteractionComponent::RefreshDetection()
 
 void UInteractionComponent::TickDetection()
 {
+	CSV_SCOPED_TIMING_STAT(InteractionPlugin, Detection);
 	AActor* Owner = GetOwner();
 	if (!DetectionStrategy || !Owner)
 	{
