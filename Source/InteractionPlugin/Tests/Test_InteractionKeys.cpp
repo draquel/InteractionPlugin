@@ -262,4 +262,144 @@ bool FInteractionPromptLinesTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FInteractionPromptStatusForInteractorTest,
+	"Interaction.Prompt.StatusForInteractor",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FInteractionPromptStatusForInteractorTest::RunTest(const FString& Parameters)
+{
+	using namespace InteractionTestHelpers;
+	FWorldScope Scope(TEXT("InteractionPromptStatusForInteractorTest"));
+	UWorld* World = Scope.World;
+
+	AActor* WithCan = nullptr;
+	AActor* WithoutCan = nullptr;
+	SpawnInteractor(World, FVector::ZeroVector, false, WithCan);
+	SpawnInteractor(World, FVector(0.0, 100.0, 0.0), false, WithoutCan);
+	AActor* CapActor = nullptr;
+	UInteractableComponent* Cap = SpawnWith<UInteractableComponent>(World, FVector(100.0, 0.0, 0.0), false, CapActor);
+	AddOption(Cap, CGFGameplayTags::Interaction_Type_Use, TEXT("Pour"), false, 1.0f, true);
+
+	auto StatusFor = [Cap](AActor* Interactor)
+	{
+		FText Status;
+		TArray<FText> Lines;
+		UInteractionPromptWidget::BuildLines(Cap, Interactor, Status, Lines);
+		return Status.ToString();
+	};
+
+	// With no modifier every interactor reads the point's own line.
+	Cap->SetStatusText(FText::FromString(TEXT("Fuel cap  31 / 50 L")));
+	TestEqual(TEXT("With no modifier the line for an interactor is the point's"), Cap->GetStatusTextFor(WithCan).ToString(), FString(TEXT("Fuel cap  31 / 50 L")));
+	TestEqual(TEXT("and the prompt shows it"), StatusFor(WithoutCan), FString(TEXT("Fuel cap  31 / 50 L")));
+
+	// A modifier says more to the one it concerns.
+	Cap->StatusModifier = [WithoutCan](AActor* Interactor, FText& InOutStatus)
+	{
+		if (Interactor == WithoutCan)
+		{
+			InOutStatus = FText::FromString(InOutStatus.ToString() + TEXT("  needs a fuel can"));
+		}
+	};
+	TestEqual(TEXT("The interactor the modifier leaves alone reads the point's line"), StatusFor(WithCan), FString(TEXT("Fuel cap  31 / 50 L")));
+	TestEqual(TEXT("The other reads what the modifier made of it"), StatusFor(WithoutCan), FString(TEXT("Fuel cap  31 / 50 L  needs a fuel can")));
+	TestEqual(TEXT("The point's own line is unchanged"), Cap->GetStatusText().ToString(), FString(TEXT("Fuel cap  31 / 50 L")));
+	TestEqual(TEXT("Nobody asking reads the point's line as the modifier leaves it for nobody"), Cap->GetStatusTextFor(nullptr).ToString(), FString(TEXT("Fuel cap  31 / 50 L")));
+
+	// A point with no line of its own can be given one for an interactor.
+	Cap->SetStatusText(FText::GetEmpty());
+	Cap->StatusModifier = [WithoutCan](AActor* Interactor, FText& InOutStatus)
+	{
+		if (Interactor == WithoutCan)
+		{
+			InOutStatus = FText::FromString(TEXT("needs a fuel can"));
+		}
+	};
+	TestTrue(TEXT("No line for the one"), StatusFor(WithCan).IsEmpty());
+	TestEqual(TEXT("and a line for the other"), StatusFor(WithoutCan), FString(TEXT("needs a fuel can")));
+	Cap->StatusModifier = nullptr;
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FInteractionTargetingOfferChangeReannouncesTest,
+	"Interaction.Targeting.OfferChangeReannounces",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FInteractionTargetingOfferChangeReannouncesTest::RunTest(const FString& Parameters)
+{
+	using namespace InteractionTestHelpers;
+	FWorldScope Scope(TEXT("InteractionTargetingOfferChangeReannouncesTest"));
+	UWorld* World = Scope.World;
+
+	AActor* Player = nullptr;
+	UInteractionComponent* Interaction = SpawnInteractor(World, FVector::ZeroVector, false, Player);
+	UInteractionEventRecorder* Events = Record(Interaction);
+
+	// What the point offers depends on what the interactor carries, which the point is never told about.
+	AActor* CapActor = nullptr;
+	UInteractableComponent* Cap = SpawnWith<UInteractableComponent>(World, FVector(100.0, 0.0, 0.0), false, CapActor);
+	AddOption(Cap, CGFGameplayTags::Interaction_Type_Use, TEXT("Pour"), false, 1.0f, true);
+	int32 CarriedLitres = 12;
+	Cap->OptionsModifier = [&CarriedLitres](AActor*, TArray<FInteractionOption>& InOutOptions)
+	{
+		if (CarriedLitres <= 0)
+		{
+			InOutOptions.Reset();
+		}
+		else if (InOutOptions.Num() > 0)
+		{
+			InOutOptions[0].DisplayText = FText::FromString(FString::Printf(TEXT("Pour from can (%d L)"), CarriedLitres));
+		}
+	};
+	bool bNeedsCan = false;
+	Cap->StatusModifier = [&bNeedsCan](AActor*, FText& InOutStatus)
+	{
+		if (bNeedsCan)
+		{
+			InOutStatus = FText::FromString(TEXT("needs a fuel can"));
+		}
+	};
+	if (!TestNotNull(TEXT("The engine's cube mesh"), AddBlockingCube(CapActor, FVector::ZeroVector)))
+	{
+		return true;
+	}
+
+	Interaction->RefreshDetection();
+	if (!TestTrue(TEXT("Detection chose the cap"), Interaction->CurrentBestTarget.Get() == Cap))
+	{
+		return true;
+	}
+	const int32 Found = Events->Found.Num();
+	Interaction->RefreshDetection();
+	Interaction->RefreshDetection();
+	TestEqual(TEXT("The same target offering the same is not announced again"), Events->Found.Num(), Found);
+
+	CarriedLitres = 10;
+	Interaction->RefreshDetection();
+	TestEqual(TEXT("A changed option text announces the target again, so the prompt is rebuilt"), Events->Found.Num(), Found + 1);
+	Interaction->RefreshDetection();
+	TestEqual(TEXT("once"), Events->Found.Num(), Found + 1);
+
+	CarriedLitres = 0;
+	Interaction->RefreshDetection();
+	TestEqual(TEXT("An option that is no longer offered announces it again"), Events->Found.Num(), Found + 2);
+
+	bNeedsCan = true;
+	Interaction->RefreshDetection();
+	TestEqual(TEXT("A changed status for this interactor announces it again"), Events->Found.Num(), Found + 3);
+	Interaction->RefreshDetection();
+	TestEqual(TEXT("and once"), Events->Found.Num(), Found + 3);
+
+	// The point's own notice is not doubled by the next pass.
+	CarriedLitres = 5;
+	Cap->NotifyOptionsChanged();
+	TestEqual(TEXT("The point's own notice announces it"), Events->Found.Num(), Found + 4);
+	Interaction->RefreshDetection();
+	TestEqual(TEXT("and the pass after it does not announce the same change again"), Events->Found.Num(), Found + 4);
+	TestEqual(TEXT("The target was never lost"), Events->Lost.Num(), 0);
+	Cap->OptionsModifier = nullptr;
+	Cap->StatusModifier = nullptr;
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS

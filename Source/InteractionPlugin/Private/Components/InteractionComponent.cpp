@@ -200,6 +200,17 @@ void UInteractionComponent::TickDetection()
 	{
 		SetBestTarget(Best);
 	}
+	else if (Best)
+	{
+		// The same target, offering this owner something else now (a can they carry was emptied): announced again, so
+		// the prompt is rebuilt.
+		FString Offer = DescribeOffer(Best);
+		if (Offer != AnnouncedOffer)
+		{
+			AnnouncedOffer = MoveTemp(Offer);
+			OnInteractableFound.Broadcast(Best);
+		}
+	}
 
 #if !UE_BUILD_SHIPPING
 	if (bDraw)
@@ -227,6 +238,7 @@ void UInteractionComponent::SetBestTarget(UInteractableComponent* Target)
 
 	CurrentBestTarget = Target;
 	bHasTarget = Target != nullptr;
+	AnnouncedOffer = DescribeOffer(Target);
 
 	if (Target)
 	{
@@ -245,8 +257,30 @@ void UInteractionComponent::HandleTargetOptionsChanged(UInteractableComponent* I
 	UInteractableComponent* Target = CurrentBestTarget.Get();
 	if (Target && Interactable == Target)
 	{
+		AnnouncedOffer = DescribeOffer(Target);
 		OnInteractableFound.Broadcast(Target);
 	}
+}
+
+FString UInteractionComponent::DescribeOffer(const UInteractableComponent* Point) const
+{
+	if (!Point)
+	{
+		return FString();
+	}
+	AActor* Owner = GetOwner();
+	FString Offer = Point->GetStatusTextFor(Owner).ToString();
+	for (const bool bAlternate : { false, true })
+	{
+		FInteractionOption Option;
+		Offer += TEXT('\n');
+		if (Point->GetOptionForKey(Owner, bAlternate, Option))
+		{
+			Offer += FString::Printf(TEXT("%s|%s|%.3f|%d"), *Option.InteractionType.ToString(), *Option.DisplayText.ToString(),
+				Option.bRequiresHold ? Option.HoldDuration : 0.0f, Option.bRepeatWhileHeld ? 1 : 0);
+		}
+	}
+	return Offer;
 }
 
 void UInteractionComponent::RefreshCurrentTarget()

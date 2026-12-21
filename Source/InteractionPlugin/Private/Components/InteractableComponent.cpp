@@ -108,6 +108,16 @@ void UInteractableComponent::SetStatusText(const FText& Text)
 	NotifyOptionsChanged();
 }
 
+FText UInteractableComponent::GetStatusTextFor(AActor* Interactor) const
+{
+	FText Line = StatusText;
+	if (StatusModifier)
+	{
+		StatusModifier(Interactor, Line);
+	}
+	return Line;
+}
+
 void UInteractableComponent::NotifyOptionsChanged()
 {
 	OnOptionsChanged.Broadcast(this);

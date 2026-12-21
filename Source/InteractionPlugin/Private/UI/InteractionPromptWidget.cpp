@@ -49,7 +49,7 @@ namespace InteractionPromptRows
 		{
 			return;
 		}
-		OutStatus = Point->GetStatusText();
+		OutStatus = Point->GetStatusTextFor(Interactor);
 		for (const bool bAlternate : { false, true })
 		{
 			FInteractionOption Option;

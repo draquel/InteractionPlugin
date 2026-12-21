@@ -299,6 +299,19 @@ private:
 	/** The interactable component whose OnOptionsChanged is hooked (the current target's). */
 	TWeakObjectPtr<UInteractableComponent> HookedTargetInteractable;
 
+	/**
+	 * What a point offers the owner now, as text: its status line for the owner and, per interact key, the option's
+	 * type, text and hold. Two that are equal draw the same prompt.
+	 */
+	FString DescribeOffer(const UInteractableComponent* Point) const;
+
+	/**
+	 * The current target's offer when it was last announced (OnInteractableFound). What a point offers can depend on
+	 * the owner (what they carry) or on the world around it, which the point is never told about: each detection pass
+	 * compares, and announces the target again when the offer has changed.
+	 */
+	FString AnnouncedOffer;
+
 	// -----------------------------------------------------------------------
 	// Channeled interaction state
 	// -----------------------------------------------------------------------

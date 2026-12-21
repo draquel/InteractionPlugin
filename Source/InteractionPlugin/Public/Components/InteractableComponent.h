@@ -142,6 +142,15 @@ public:
 	UFUNCTION(BlueprintCallable, BlueprintPure, Category = "Interactable")
 	FText GetStatusText() const { return StatusText; }
 
+	/**
+	 * The status line as one interactor reads it: the point's own line as StatusModifier leaves it for them (a fuel cap
+	 * adds "needs a fuel can" for somebody who carries none). The prompt shows this.
+	 * @param Interactor Who reads it; may be null
+	 * @return The line; the point's own with no modifier
+	 */
+	UFUNCTION(BlueprintCallable, BlueprintPure, Category = "Interactable")
+	FText GetStatusTextFor(AActor* Interactor) const;
+
 	UFUNCTION(BlueprintCallable, Category = "Interactable")
 	void Enable();
 
@@ -195,6 +204,14 @@ public:
 	 * flame). Applied by GetInteractionOptions() to a copy of InteractionOptions. Set by the owning actor.
 	 */
 	TFunction<void(AActor* Interactor, TArray<FInteractionOption>& InOutOptions)> OptionsModifier;
+
+	/**
+	 * Optional C++ hook that tailors the status line to one interactor: what GetStatusTextFor() answers, starting from
+	 * the point's own line. Like the options it is read on every machine that shows prompts, from state that machine
+	 * has; an interactor whose target it is follows the result (its prompt is rebuilt when the line changes for it).
+	 * Set by the owning actor.
+	 */
+	TFunction<void(AActor* Interactor, FText& InOutStatus)> StatusModifier;
 
 protected:
 	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
