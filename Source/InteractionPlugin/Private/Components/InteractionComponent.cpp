@@ -475,6 +475,11 @@ bool UInteractionComponent::GetOfferedOption(const UInteractableComponent* Point
 	return Point && Point->GetOptionForKey(GetOwner(), bAlternate, OutOption);
 }
 
+bool UInteractionComponent::IsHold(const FInteractionOption& Option)
+{
+	return Option.bRequiresHold && Option.HoldDuration > 0.0f;
+}
+
 EInteractionResult UInteractionComponent::PressInteract(bool bAlternate)
 {
 	UInteractableComponent* Point = CurrentBestTarget.Get();
@@ -483,7 +488,7 @@ EInteractionResult UInteractionComponent::PressInteract(bool bAlternate)
 	{
 		return EInteractionResult::Failed;
 	}
-	if (!Option.bRequiresHold || Option.HoldDuration <= 0.0f)
+	if (!IsHold(Option))
 	{
 		return TryInteractWithPoint(Point, Option.InteractionType);
 	}
@@ -552,6 +557,11 @@ EInteractionResult UInteractionComponent::TryInteractWithPoint(UInteractableComp
 	// refuse it the same way).
 	FInteractionOption Offered;
 	if (!Point->ResolveOption(GetOwner(), InteractionType, Offered))
+	{
+		return EInteractionResult::Failed;
+	}
+	// A hold is held: PressInteract or StartChanneledInteraction runs it, and the server times it.
+	if (IsHold(Offered))
 	{
 		return EInteractionResult::Failed;
 	}
@@ -812,10 +822,21 @@ void UInteractionComponent::ServerRPC_RequestInteract_Implementation(UInteractab
 		return;
 	}
 
-	// 2. Execute
+	// 2. An option that takes a hold does not run at once: only the channel this server times completes it. No honest
+	// client sends this (its own request refuses the same option), so it is logged.
+	FInteractionOption Offered;
+	if (Point->ResolveOption(GetOwner(), InteractionType, Offered) && IsHold(Offered))
+	{
+		UE_LOG(LogIAP, Warning, TEXT("%s asked to run %s on %s at once: the option takes a hold of %.2f s. Refused."),
+			*GetNameSafe(GetOwner()), *InteractionType.ToString(), *GetNameSafe(Point->GetOwner()), Offered.HoldDuration);
+		ClientRPC_InteractionResult(Point, InteractionType, EInteractionResult::Failed);
+		return;
+	}
+
+	// 3. Execute
 	EInteractionResult Result = Point->Interact(GetOwner(), InteractionType);
 
-	// 3. Notify client
+	// 4. Notify client
 	ClientRPC_InteractionResult(Point, InteractionType, Result);
 }
 

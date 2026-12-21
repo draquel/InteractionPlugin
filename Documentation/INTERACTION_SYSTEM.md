@@ -478,7 +478,11 @@ character interacts with nothing, and the server refuses a seated player's reque
 vehicle plan's P3b). An owner that refuses is also offered nothing: the detection pass clears its targets, so no
 prompt shows for what a request would be refused. Beside the predicate, a request has to be for an option the point
 offers that interactor (`ResolveOption`; "Two Keys, and Holds From a Key"): the server answers `Failed` to a type the
-point does not offer the player who asked, so a modified client cannot run an option its player was not shown. Sight, the aim cone and the close reach are never in it (see "The
+point does not offer the player who asked, so a modified client cannot run an option its player was not shown. An
+option that takes a hold (`bRequiresHold` with a `HoldDuration` over 0) never runs at once: `TryInteractWithPoint`
+returns `Failed` for it on every machine, and the server answers `Failed` (and logs a warning) to a request for it,
+so only the channel the server times completes a hold, and a modified client cannot have a held second's effect
+without its second (`Interaction.Channeled.HoldIsHeld`). Sight, the aim cone and the close reach are never in it (see "The
 Sight Rule"). A point the server cannot
 resolve arrives as null and is answered `Failed`; a channeling client ends its channel on any answer whose point is
 null.

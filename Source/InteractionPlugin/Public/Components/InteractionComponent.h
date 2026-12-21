@@ -131,8 +131,10 @@ public:
 	 * @param Point           The point
 	 * @param InteractionType One of the options it offers this interactor (invalid = the first key's)
 	 * @return Success or the handler's result with authority; InProgress when the request went to the server; Failed when
-	 *         the check refused (no point, out of range, disabled, not allowed) or the point does not offer this
-	 *         interactor that option (nothing is sent to the server then)
+	 *         the check refused (no point, out of range, disabled, not allowed), the point does not offer this
+	 *         interactor that option, or the option takes a hold (a hold runs through PressInteract or
+	 *         StartChanneledInteraction, which the server times; the server refuses a request for one the same way).
+	 *         Nothing is sent to the server then
 	 */
 	UFUNCTION(BlueprintCallable, Category = "Interaction")
 	EInteractionResult TryInteractWithPoint(UInteractableComponent* Point, FGameplayTag InteractionType);
@@ -331,6 +333,9 @@ private:
 		FGameplayTag InteractionType;
 	};
 	FKeyHold KeyHold;
+
+	/** Whether an option takes a hold: it says so and gives a time. Such an option never runs at once. */
+	static bool IsHold(const FInteractionOption& Option);
 
 	/**
 	 * A channel ended on the owning machine with a result: when it is the key's hold, the option repeats, the result is
