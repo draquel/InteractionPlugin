@@ -436,9 +436,88 @@ EInteractionResult UInteractionComponent::TryInteractWith(AActor* TargetActor, F
 	return TryInteractWithPoint(FindPointOn(TargetActor), InteractionType);
 }
 
+bool UInteractionComponent::GetOfferedOption(const UInteractableComponent* Point, bool bAlternate, FInteractionOption& OutOption) const
+{
+	return Point && Point->GetOptionForKey(GetOwner(), bAlternate, OutOption);
+}
+
+EInteractionResult UInteractionComponent::PressInteract(bool bAlternate)
+{
+	UInteractableComponent* Point = CurrentBestTarget.Get();
+	FInteractionOption Option;
+	if (!GetOfferedOption(Point, bAlternate, Option))
+	{
+		return EInteractionResult::Failed;
+	}
+	if (!Option.bRequiresHold || Option.HoldDuration <= 0.0f)
+	{
+		return TryInteractWithPoint(Point, Option.InteractionType);
+	}
+
+	const EInteractionResult Result = StartChanneledInteraction(Point, Option.InteractionType, Option.HoldDuration);
+	if (Result == EInteractionResult::InProgress)
+	{
+		KeyHold.bActive = true;
+		KeyHold.bAlternate = bAlternate;
+		KeyHold.Point = Point;
+		KeyHold.InteractionType = Option.InteractionType;
+	}
+	return Result;
+}
+
+void UInteractionComponent::ReleaseInteract(bool bAlternate)
+{
+	if (!KeyHold.bActive || KeyHold.bAlternate != bAlternate)
+	{
+		return;
+	}
+	KeyHold.bActive = false;
+
+	const bool bItsChannel = ChanneledState == EChanneledState::Channeling && ChanneledTarget.Get() == KeyHold.Point.Get()
+		&& ChanneledInteractionType == KeyHold.InteractionType;
+	if (!bItsChannel)
+	{
+		return;
+	}
+	// A client whose hold has run its time waits for the server, which has completed it or is about to: a cancel now
+	// would report a hold cancelled that the server then completes.
+	if (!GetOwner()->HasAuthority() && ChanneledElapsed >= ChanneledDuration)
+	{
+		return;
+	}
+	CancelChanneledInteraction();
+}
+
+void UInteractionComponent::ContinueKeyHold(UInteractableComponent* Point, FGameplayTag InteractionType, EInteractionResult Result)
+{
+	if (!KeyHold.bActive)
+	{
+		return;
+	}
+	FInteractionOption Option;
+	const bool bRepeats = Result == EInteractionResult::Success && Point && KeyHold.Point.Get() == Point
+		&& KeyHold.InteractionType == InteractionType
+		// The player has looked away to another point: the key went down on this one.
+		&& CurrentBestTarget.Get() == Point
+		&& Point->ResolveOption(GetOwner(), InteractionType, Option)
+		&& Option.bRequiresHold && Option.bRepeatWhileHeld && Option.bAlternateKey == KeyHold.bAlternate;
+	if (!bRepeats || StartChanneledInteraction(Point, InteractionType, Option.HoldDuration) != EInteractionResult::InProgress)
+	{
+		KeyHold.bActive = false;
+	}
+}
+
 EInteractionResult UInteractionComponent::TryInteractWithPoint(UInteractableComponent* Point, FGameplayTag InteractionType)
 {
 	if (CheckInteraction(Point, InteractionType) != EInteractionResult::Success)
+	{
+		return EInteractionResult::Failed;
+	}
+
+	// What the point does not offer this interactor is refused here, before anything goes to the server (which would
+	// refuse it the same way).
+	FInteractionOption Offered;
+	if (!Point->ResolveOption(GetOwner(), InteractionType, Offered))
 	{
 		return EInteractionResult::Failed;
 	}
@@ -517,6 +596,8 @@ void UInteractionComponent::CancelChanneledInteraction()
 	}
 
 	ChanneledState = EChanneledState::Cancelled;
+	// One channel runs at a time: a key's hold that is cancelled, by the key or by a cancel rule, does not start again.
+	KeyHold.bActive = false;
 
 	UInteractableComponent* Point = ChanneledTarget.Get();
 	FInteractionContext Context = MakeContext(Point, ChanneledInteractionType);
@@ -619,6 +700,8 @@ void UInteractionComponent::CompleteChanneledInteraction()
 	}
 
 	EndChannel();
+	// A host's or a standalone player's key is still down on a hold that repeats: the next one starts here.
+	ContinueKeyHold(Point, InteractionType, Result);
 }
 
 float UInteractionComponent::ResolveChannelDuration(const UInteractableComponent* Point, FGameplayTag InteractionType, float Duration) const
@@ -628,17 +711,15 @@ float UInteractionComponent::ResolveChannelDuration(const UInteractableComponent
 		return 0.0f;
 	}
 
-	// The option as this interactor sees it (an options modifier may change it); no type means the first, as Interact does.
-	const TArray<FInteractionOption> Options = Point->GetInteractionOptions(GetOwner());
-	const FInteractionOption* Option = InteractionType.IsValid()
-		? Options.FindByPredicate([&InteractionType](const FInteractionOption& Candidate) { return Candidate.InteractionType == InteractionType; })
-		: (Options.Num() > 0 ? &Options[0] : nullptr);
-	if (!Option)
+	// The option as this interactor sees it (an options modifier may change or withhold it); no type means the first
+	// key's, as Interact does.
+	FInteractionOption Option;
+	if (!Point->ResolveOption(GetOwner(), InteractionType, Option))
 	{
 		return 0.0f;
 	}
 
-	const float HoldFloor = Option->bRequiresHold ? Option->HoldDuration : 0.0f;
+	const float HoldFloor = Option.bRequiresHold ? Option.HoldDuration : 0.0f;
 	return FMath::Max(Duration, HoldFloor);
 }
 
@@ -773,6 +854,12 @@ void UInteractionComponent::ClientRPC_InteractionResult_Implementation(UInteract
 	else
 	{
 		OnInteractionFailed.Broadcast(Context, Result);
+	}
+
+	// This client's key is still down on a hold that repeats: the next one starts, and asks the server again.
+	if (bEndsChannel)
+	{
+		ContinueKeyHold(Point, InteractionType, Result);
 	}
 }
 

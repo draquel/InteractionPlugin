@@ -67,6 +67,47 @@ TArray<FInteractionOption> UInteractableComponent::GetInteractionOptions(AActor*
 	return Options;
 }
 
+bool UInteractableComponent::GetOptionForKey(AActor* Interactor, bool bAlternateKey, FInteractionOption& OutOption) const
+{
+	for (const FInteractionOption& Option : GetInteractionOptions(Interactor))
+	{
+		if (Option.bAlternateKey == bAlternateKey)
+		{
+			OutOption = Option;
+			return true;
+		}
+	}
+	return false;
+}
+
+bool UInteractableComponent::ResolveOption(AActor* Interactor, FGameplayTag InteractionType, FInteractionOption& OutOption) const
+{
+	// No type is the first key's option: what the interact key would run.
+	if (!InteractionType.IsValid())
+	{
+		return GetOptionForKey(Interactor, /*bAlternateKey=*/false, OutOption);
+	}
+	for (const FInteractionOption& Option : GetInteractionOptions(Interactor))
+	{
+		if (Option.InteractionType == InteractionType)
+		{
+			OutOption = Option;
+			return true;
+		}
+	}
+	return false;
+}
+
+void UInteractableComponent::SetStatusText(const FText& Text)
+{
+	if (Text.ToString().Equals(StatusText.ToString(), ESearchCase::CaseSensitive))
+	{
+		return;
+	}
+	StatusText = Text;
+	NotifyOptionsChanged();
+}
+
 void UInteractableComponent::NotifyOptionsChanged()
 {
 	OnOptionsChanged.Broadcast(this);
@@ -88,28 +129,14 @@ EInteractionResult UInteractableComponent::Interact(AActor* Interactor, FGamepla
 		return EInteractionResult::NotAllowed;
 	}
 
-	// Resolve interaction type: if none specified, use the first available option
-	FGameplayTag ResolvedType = InteractionType;
-	if (!ResolvedType.IsValid() && InteractionOptions.Num() > 0)
-	{
-		ResolvedType = InteractionOptions[0].InteractionType;
-	}
-
-	// Verify the resolved interaction type is one of our options
-	bool bValidOption = false;
-	for (const FInteractionOption& Option : InteractionOptions)
-	{
-		if (Option.InteractionType == ResolvedType)
-		{
-			bValidOption = true;
-			break;
-		}
-	}
-
-	if (!bValidOption)
+	// The option must be one the point offers this interactor (its options modifier may withhold one from the fixed
+	// list); no type is the first key's.
+	FInteractionOption Option;
+	if (!ResolveOption(Interactor, InteractionType, Option))
 	{
 		return EInteractionResult::Failed;
 	}
+	const FGameplayTag ResolvedType = Option.InteractionType;
 
 	// Use handler if set, otherwise succeed
 	EInteractionResult Result = EInteractionResult::Success;

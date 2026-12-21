@@ -36,6 +36,15 @@ public:
 	/** The results OnInteractionFailed carried. */
 	TArray<EInteractionResult> Failed;
 
+	/** The interaction types OnInteractionFailed carried, one per entry of Failed. */
+	TArray<FGameplayTag> FailedTypes;
+
+	/** How many times OnInteractionStarted fired. */
+	int32 Started = 0;
+
+	UFUNCTION()
+	void HandleStarted(const FInteractionContext& Context);
+
 	UFUNCTION()
 	void HandleFound(UActorComponent* InteractionPoint);
 
