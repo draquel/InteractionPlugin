@@ -6,8 +6,13 @@
 #include "Engine/World.h"
 #include "GameFramework/PlayerController.h"
 #include "GameFramework/Pawn.h"
+#include "Interfaces/CGFInteractionSourceInterface.h"
 #include "Camera/PlayerCameraManager.h"
 #include "TimerManager.h"
+#include "ProfilingDebugging/CsvProfiler.h"
+
+// A CSV profile's column InteractionPlugin/GameThread/Detection: the detection passes' time in each frame, in ms (G522).
+CSV_DEFINE_CATEGORY(InteractionPlugin, true);
 
 UInteractionComponent::UInteractionComponent()
 {
@@ -109,9 +114,18 @@ void UInteractionComponent::RefreshDetection()
 
 void UInteractionComponent::TickDetection()
 {
+	CSV_SCOPED_TIMING_STAT(InteractionPlugin, Detection);
 	AActor* Owner = GetOwner();
 	if (!DetectionStrategy || !Owner)
 	{
+		return;
+	}
+	// An owner that refuses every interaction now (a seated character) is offered nothing: no target, so no prompt for
+	// what a request would be refused (CheckInteraction's fifth test).
+	if (Owner->Implements<UCGFInteractionSourceInterface>() && ICGFInteractionSourceInterface::Execute_IsInteractionRefused(Owner))
+	{
+		NearbyInteractables.Reset();
+		SetBestTarget(nullptr);
 		return;
 	}
 
@@ -790,6 +804,12 @@ EInteractionResult UInteractionComponent::CheckInteraction(const UInteractableCo
 
 	// 4. It allows this interactor
 	if (!Point->CanInteract(GetOwner(), MakeContext(Point, InteractionType)))
+	{
+		return EInteractionResult::NotAllowed;
+	}
+
+	// 5. The owner does not refuse for itself (a seated character interacts with nothing)
+	if (GetOwner()->Implements<UCGFInteractionSourceInterface>() && ICGFInteractionSourceInterface::Execute_IsInteractionRefused(GetOwner()))
 	{
 		return EInteractionResult::NotAllowed;
 	}

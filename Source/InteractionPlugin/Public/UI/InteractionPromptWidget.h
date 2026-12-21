@@ -100,6 +100,14 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "InteractionPrompt")
 	void ShowPromptForPoint(UInteractableComponent* Point);
 
+	/**
+	 * Show the prompt with a text of its own and no point: at FallbackAnchor, with the key's label (a seated player's
+	 * "Get out"). The next ShowPromptForPoint replaces it and HidePrompt ends it.
+	 * @param Text The action's text; empty hides the prompt
+	 */
+	UFUNCTION(BlueprintCallable, Category = "InteractionPrompt")
+	void ShowPromptText(const FText& Text);
+
 	/** Hide the prompt. */
 	UFUNCTION(BlueprintCallable, Category = "InteractionPrompt")
 	void HidePrompt();
@@ -121,6 +129,9 @@ private:
 
 	/** The point the prompt is shown for; the prompt hides when it dies. */
 	TWeakObjectPtr<UInteractableComponent> ShownPoint;
+
+	/** The prompt shows a text of its own (ShowPromptText): no point to follow, none whose death hides it. */
+	bool bShowsOwnText = false;
 
 	UPROPERTY()
 	TObjectPtr<UBorder> RootBorder;

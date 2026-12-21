@@ -148,7 +148,8 @@ actor; subclasses implement `DetectInteractables(SourceActor, InteractionRange, 
 ```
 Interact input → UInteractionComponent::TryInteract(InteractionType)
     → TryInteractWithPoint(CurrentBestTarget, Type)
-        → CheckInteraction: the point resolves, is enabled, is within InteractionRange (to its place), CanInteract
+        → CheckInteraction: the point resolves, is enabled, is within InteractionRange (to its place), CanInteract,
+          and the owner does not refuse for itself (a seated character)
         → client: ServerRPC_RequestInteract(Point, Type), returns InProgress
               server checks again (see Multiplayer), runs Interact, answers with ClientRPC_InteractionResult
               → OnInteractionCompleted (Success) or OnInteractionFailed on the client
@@ -360,6 +361,10 @@ inside the viewport (`ClampToViewport`). When the place cannot be projected (it 
 is off, the prompt sits at `FallbackAnchor` (a fraction of the viewport; the character's controller sets 0.5, 0.7). A
 point that dies hides the prompt. The widget places itself; its owner adds it to the viewport and sets no anchors.
 
+`ShowPromptText(Text)` shows the prompt with a text of its own and no point, at `FallbackAnchor` with the key's label:
+a seated player's "Get out", or "Stop to get out" (the character's controller shows its seat's line this way). The next
+`ShowPromptForPoint` replaces it, `HidePrompt` or an empty text ends it.
+
 ### Enable / Disable
 
 `bIsEnabled` decides whether detection sees the component. It replicates and is `BlueprintReadOnly`: change it on the
@@ -403,6 +408,8 @@ EInteractionResult UInteractionComponent::CheckInteraction(const UInteractableCo
         return EInteractionResult::OutOfRange;
     if (!Point->IsEnabled()) return EInteractionResult::Failed;
     if (!Point->CanInteract(GetOwner(), MakeContext(Point, InteractionType))) return EInteractionResult::NotAllowed;
+    if (GetOwner()->Implements<UCGFInteractionSourceInterface>() && ICGFInteractionSourceInterface::Execute_IsInteractionRefused(GetOwner()))
+        return EInteractionResult::NotAllowed;                                                      // the owner refuses for itself
     return EInteractionResult::Success;
 }
 
@@ -421,9 +428,13 @@ void UInteractionComponent::ServerRPC_RequestInteract_Implementation(UInteractab
 `CheckInteraction` is the one predicate (code review decision D-CR16): the client runs it before it sends (without the
 tolerance), so most refusals never reach the network, and both server RPCs, the instant request and the channeled start,
 run it again (G92 added the channeled start's `CanInteract`). The 10% range tolerance absorbs the
-client being slightly ahead of where the server sees it. It keeps exactly these four checks: the point resolves, it is
-within range measured from the owner's location to the point's place, it is enabled, and its `CanInteract` allows the
-interactor. Sight, the aim cone and the close reach are never in it (see "The Sight Rule"). A point the server cannot
+client being slightly ahead of where the server sees it. It keeps exactly these five checks: the point resolves, it is
+within range measured from the owner's location to the point's place, it is enabled, its `CanInteract` allows the
+interactor, and the owner does not refuse for itself (`ICGFInteractionSourceInterface::IsInteractionRefused`: a seated
+character interacts with nothing, and the server refuses a seated player's request whatever its client sent; the
+vehicle plan's P3b). An owner that refuses is also offered nothing: the detection pass clears its targets, so no
+prompt shows for what a request would be refused. Sight, the aim cone and the close reach are never in it (see "The
+Sight Rule"). A point the server cannot
 resolve arrives as null and is answered `Failed`; a channeling client ends its channel on any answer whose point is
 null.
 
