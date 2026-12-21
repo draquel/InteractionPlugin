@@ -96,12 +96,45 @@ public:
 	EInteractionResult TryInteract(FGameplayTag InteractionType);
 
 	/**
+	 * What a point offers this interactor on one interact key.
+	 * @param Point      The point
+	 * @param bAlternate The alternate key, not the first
+	 * @param OutOption  The option, when there is one
+	 * @return False with no point, or when it offers this interactor nothing on that key
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Interaction")
+	bool GetOfferedOption(const UInteractableComponent* Point, bool bAlternate, FInteractionOption& OutOption) const;
+
+	/**
+	 * An interact key went down: use the option the current target offers on that key. A hold option starts a hold of
+	 * its HoldDuration, which ReleaseInteract ends and which starts again each time it completes when the option repeats
+	 * (bRepeatWhileHeld), the key is still down and the target is still the point the key went down on; any other
+	 * option runs at once. Call it on the machine that owns the interactor.
+	 * @param bAlternate The alternate key, not the first
+	 * @return As TryInteractWithPoint for an option that runs at once; as StartChanneledInteraction for a hold; Failed,
+	 *         with nothing sent to the server, when there is no target or it offers nothing on that key
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Interaction")
+	EInteractionResult PressInteract(bool bAlternate);
+
+	/**
+	 * An interact key came up: the hold that key started is cancelled, and no other starts. A client whose hold has run
+	 * its time and waits for the server's answer keeps waiting: the server has completed it or is about to.
+	 * @param bAlternate The alternate key, not the first
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Interaction")
+	void ReleaseInteract(bool bAlternate);
+
+	/**
 	 * Attempt an instant interaction with one point: the request check, then the interaction (here with authority, else
 	 * a request to the server).
 	 * @param Point           The point
-	 * @param InteractionType One of the options it offers (invalid = its first)
+	 * @param InteractionType One of the options it offers this interactor (invalid = the first key's)
 	 * @return Success or the handler's result with authority; InProgress when the request went to the server; Failed when
-	 *         the check refused (no point, out of range, disabled, not allowed)
+	 *         the check refused (no point, out of range, disabled, not allowed), the point does not offer this
+	 *         interactor that option, or the option takes a hold (a hold runs through PressInteract or
+	 *         StartChanneledInteraction, which the server times; the server refuses a request for one the same way).
+	 *         Nothing is sent to the server then
 	 */
 	UFUNCTION(BlueprintCallable, Category = "Interaction")
 	EInteractionResult TryInteractWithPoint(UInteractableComponent* Point, FGameplayTag InteractionType);
@@ -268,6 +301,19 @@ private:
 	/** The interactable component whose OnOptionsChanged is hooked (the current target's). */
 	TWeakObjectPtr<UInteractableComponent> HookedTargetInteractable;
 
+	/**
+	 * What a point offers the owner now, as text: its status line for the owner and, per interact key, the option's
+	 * type, text and hold. Two that are equal draw the same prompt.
+	 */
+	FString DescribeOffer(const UInteractableComponent* Point) const;
+
+	/**
+	 * The current target's offer when it was last announced (OnInteractableFound). What a point offers can depend on
+	 * the owner (what they carry) or on the world around it, which the point is never told about: each detection pass
+	 * compares, and announces the target again when the offer has changed.
+	 */
+	FString AnnouncedOffer;
+
 	// -----------------------------------------------------------------------
 	// Channeled interaction state
 	// -----------------------------------------------------------------------
@@ -277,6 +323,25 @@ private:
 	float ChanneledDuration = 0.0f;
 	float ChanneledElapsed = 0.0f;
 	FVector ChanneledStartLocation = FVector::ZeroVector;
+
+	/** The hold an interact key started on this machine (PressInteract), while it runs or may start again. */
+	struct FKeyHold
+	{
+		bool bActive = false;
+		bool bAlternate = false;
+		TWeakObjectPtr<UInteractableComponent> Point;
+		FGameplayTag InteractionType;
+	};
+	FKeyHold KeyHold;
+
+	/** Whether an option takes a hold: it says so and gives a time. Such an option never runs at once. */
+	static bool IsHold(const FInteractionOption& Option);
+
+	/**
+	 * A channel ended on the owning machine with a result: when it is the key's hold, the option repeats, the result is
+	 * Success and the target is still its point, start it again; otherwise the key's hold is over.
+	 */
+	void ContinueKeyHold(UInteractableComponent* Point, FGameplayTag InteractionType, EInteractionResult Result);
 
 	void TickChanneling(float DeltaTime);
 	/** Authority: run the interactable's Interact, broadcast, and tell a remote owner the result. */
@@ -289,7 +354,8 @@ private:
 	/**
 	 * The channel length for an option: the requested Duration, never shorter than the option's HoldDuration when it
 	 * requires a hold, so a client cannot shorten a hold. Both machines use it.
-	 * @return The duration, or 0 when the point does not offer the option (or there is no point or no duration)
+	 * @return The duration, or 0 when the point does not offer this interactor the option (or there is no point or no
+	 *         duration)
 	 */
 	float ResolveChannelDuration(const UInteractableComponent* Point, FGameplayTag InteractionType, float Duration) const;
 

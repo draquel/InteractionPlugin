@@ -90,14 +90,66 @@ public:
 	// API
 	// -----------------------------------------------------------------------
 
+	/**
+	 * What the point offers one interactor: InteractionOptions as OptionsModifier leaves them; nothing while disabled.
+	 * A request, on either machine, is for one of these.
+	 */
 	UFUNCTION(BlueprintCallable, Category = "Interactable")
 	TArray<FInteractionOption> GetInteractionOptions(AActor* Interactor) const;
+
+	/**
+	 * The option the point offers an interactor on one interact key: the first in the offered list on that key.
+	 * @param Interactor    Who asks
+	 * @param bAlternateKey The alternate key, not the first
+	 * @param OutOption     The option, when there is one
+	 * @return False when nothing is offered on that key
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Interactable")
+	bool GetOptionForKey(AActor* Interactor, bool bAlternateKey, FInteractionOption& OutOption) const;
+
+	/**
+	 * The option a request for a type means, among what the point offers the interactor.
+	 * @param Interactor      Who asks
+	 * @param InteractionType The type asked for; invalid = the first key's option
+	 * @param OutOption       The option, when there is one
+	 * @return False when the point does not offer this interactor that option
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Interactable")
+	bool ResolveOption(AActor* Interactor, FGameplayTag InteractionType, FInteractionOption& OutOption) const;
 
 	UFUNCTION(BlueprintCallable, Category = "Interactable")
 	bool CanInteract(AActor* Interactor, const FInteractionContext& Context) const;
 
+	/**
+	 * Run an option for an interactor: the handler, then OnInteractionTriggered when it answers Success.
+	 * @param Interactor      Who interacts
+	 * @param InteractionType One of the options the point offers this interactor (invalid = the first key's)
+	 * @return The handler's answer (Success with none); NotAllowed while disabled or with no interactor; Failed when the
+	 *         point does not offer this interactor that option
+	 */
 	UFUNCTION(BlueprintCallable, Category = "Interactable")
 	EInteractionResult Interact(AActor* Interactor, FGameplayTag InteractionType);
+
+	/**
+	 * Set the line the prompt shows above the point's options ("Fuel  12 of 55 L"). Not replicated: each machine that
+	 * shows prompts sets it from state it already has. A change fires OnOptionsChanged; the same text again does not.
+	 * @param Text The line; empty for none
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Interactable")
+	void SetStatusText(const FText& Text);
+
+	/** @return The line SetStatusText set; empty by default */
+	UFUNCTION(BlueprintCallable, BlueprintPure, Category = "Interactable")
+	FText GetStatusText() const { return StatusText; }
+
+	/**
+	 * The status line as one interactor reads it: the point's own line as StatusModifier leaves it for them (a fuel cap
+	 * adds "needs a fuel can" for somebody who carries none). The prompt shows this.
+	 * @param Interactor Who reads it; may be null
+	 * @return The line; the point's own with no modifier
+	 */
+	UFUNCTION(BlueprintCallable, BlueprintPure, Category = "Interactable")
+	FText GetStatusTextFor(AActor* Interactor) const;
 
 	UFUNCTION(BlueprintCallable, Category = "Interactable")
 	void Enable();
@@ -153,6 +205,18 @@ public:
 	 */
 	TFunction<void(AActor* Interactor, TArray<FInteractionOption>& InOutOptions)> OptionsModifier;
 
+	/**
+	 * Optional C++ hook that tailors the status line to one interactor: what GetStatusTextFor() answers, starting from
+	 * the point's own line. Like the options it is read on every machine that shows prompts, from state that machine
+	 * has; an interactor whose target it is follows the result (its prompt is rebuilt when the line changes for it).
+	 * Set by the owning actor.
+	 */
+	TFunction<void(AActor* Interactor, FText& InOutStatus)> StatusModifier;
+
 protected:
 	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
+
+private:
+	/** The prompt's line about the point's state (SetStatusText). */
+	FText StatusText;
 };

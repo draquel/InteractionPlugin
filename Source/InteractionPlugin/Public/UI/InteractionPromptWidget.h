@@ -13,14 +13,16 @@ class UImage;
 class UTextBlock;
 class USpacer;
 class UOverlay;
+class UProgressBar;
 
 /**
  * Interaction prompt widget ("Press E to Pick Up").
  *
  * Shows/hides based on whether the player's InteractionComponent
- * has a target. Reads the first FInteractionOption's
- * DisplayText for the action label, and sits on screen at the targeted
- * interaction point (an actor may carry several points, and the prompt says which one the key would use).
+ * has a target. Shows the point's status line when it has one, then a row for each interact key the point offers this
+ * player an option on (the key, "hold" for a hold, the option's DisplayText), and a bar while the player's hold runs.
+ * It sits on screen at the targeted interaction point (an actor may carry several points, and the prompt says which
+ * one the key would use).
  */
 UCLASS(BlueprintType, Blueprintable)
 class INTERACTIONPLUGIN_API UInteractionPromptWidget : public UUserWidget
@@ -62,6 +64,14 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "InteractionPrompt|Style")
 	FText DefaultKeyText = NSLOCTEXT("InteractionPrompt", "DefaultKey", "E");
 
+	/** The alternate interact key's label. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "InteractionPrompt|Style")
+	FText AlternateKeyText = NSLOCTEXT("InteractionPrompt", "AlternateKey", "G");
+
+	/** Color for the point's status line. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "InteractionPrompt|Style")
+	FLinearColor StatusTextColor = FLinearColor(0.8f, 0.8f, 0.8f, 1.0f);
+
 	// --- Placement ---
 
 	/** Follow the targeted point on screen; off = stay at FallbackAnchor. */
@@ -94,8 +104,20 @@ public:
 	// --- API ---
 
 	/**
-	 * Show the prompt for an interaction point: the text is the first option the point offers this player.
-	 * @param Point The point; null, or a point with no option for this player, hides the prompt
+	 * What the prompt says for a point, as text: the widget draws the same lines. The keys' labels are the class's
+	 * defaults (DefaultKeyText, AlternateKeyText).
+	 * @param Point      The point; null gives nothing
+	 * @param Interactor The player the point's options are for
+	 * @param OutStatus  The point's status line; empty when it has none
+	 * @param OutRows    One row per interact key the point offers this player an option on, the first key's first:
+	 *                   "[E]  Open" for an option that runs at once, "[E] hold  Pour" for a hold
+	 */
+	UFUNCTION(BlueprintCallable, Category = "InteractionPrompt")
+	static void BuildLines(const UInteractableComponent* Point, AActor* Interactor, FText& OutStatus, TArray<FText>& OutRows);
+
+	/**
+	 * Show the prompt for an interaction point: its status line and a row per key it offers this player an option on.
+	 * @param Point The point; null, or a point with no option for this player and no status line, hides the prompt
 	 */
 	UFUNCTION(BlueprintCallable, Category = "InteractionPrompt")
 	void ShowPromptForPoint(UInteractableComponent* Point);
@@ -136,9 +158,32 @@ private:
 	UPROPERTY()
 	TObjectPtr<UBorder> RootBorder;
 
+	/** The first row's key label and action text. */
 	UPROPERTY()
 	TObjectPtr<UTextBlock> KeyLabel;
 
 	UPROPERTY()
 	TObjectPtr<UTextBlock> ActionLabel;
+
+	/** The first row; collapsed when the prompt shows a status line and no option. */
+	UPROPERTY()
+	TObjectPtr<UWidget> FirstRow;
+
+	/** The point's status line, above the rows; collapsed when the point has none. */
+	UPROPERTY()
+	TObjectPtr<UTextBlock> StatusLabel;
+
+	/** The second row (a point that offers an option on each key); collapsed otherwise. */
+	UPROPERTY()
+	TObjectPtr<UWidget> SecondRow;
+
+	UPROPERTY()
+	TObjectPtr<UTextBlock> SecondKeyLabel;
+
+	UPROPERTY()
+	TObjectPtr<UTextBlock> SecondActionLabel;
+
+	/** The hold's progress, under the rows; collapsed unless the owning pawn's interaction component channels. */
+	UPROPERTY()
+	TObjectPtr<UProgressBar> HoldBar;
 };

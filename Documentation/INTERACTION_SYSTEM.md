@@ -203,6 +203,34 @@ to (damage lives in the game layer's combat component), so it was removed; a gam
 its hold with its copy of the player, and `ClientRPC_InteractionResult` ending the client's channel), run by the
 in-editor gate.
 
+### Two Keys, and Holds From a Key
+
+A point offers a player at most one option on each of two interact keys (the vehicle plan's P4, D305): the first in
+its offered list with `bAlternateKey` false is the first key's, the first with it true the alternate key's
+(`UInteractableComponent::GetOptionForKey`; `UInteractionComponent::GetOfferedOption` asks it for the owner). "What a
+point offers one interactor" is its `InteractionOptions` as `OptionsModifier` leaves them, and nothing while it is
+disabled; `ResolveOption(Interactor, Type)` is the one lookup of the option a request means (an invalid type is the
+first key's option). Every request goes through it: `TryInteractWithPoint`, `StartChanneledInteraction`, the channel's
+length and `Interact` itself refuse a type the point does not offer that interactor with `Failed`, on the client before
+anything is sent and on the server whatever the client sent. A point with one option behaves as before.
+
+The keys are `PressInteract(bAlternate)` and `ReleaseInteract(bAlternate)`, called on the machine that owns the
+interactor:
+
+- A press uses the option the current target offers on that key. An option that runs at once goes on as
+  `TryInteractWithPoint`; a hold option starts a channel of its `HoldDuration`. With no target, or nothing offered on
+  the key, the press is `Failed` and nothing is sent.
+- A release cancels the hold that key started, and only that one. A client whose hold has run its time and waits for
+  the server's answer keeps waiting: the server has completed it or is about to, and a cancel there would report a
+  hold cancelled that the server then completes.
+- **A repeating hold** (`bRepeatWhileHeld`) starts again each time it completes with `Success`, for as long as the key
+  stays down and the target is still the point the key went down on. The handler runs once per completed hold, on the
+  server; any other answer ends it. Pouring fuel is a one-second hold that repeats. Each second is a request of its
+  own, checked again by the server.
+
+Tests: `Interaction.Flow.TwoKeys`, `.OneOptionUnchanged`, `.OfferedPerPlayer`; `Interaction.Channeled.PressAndRelease`,
+`.Repeats`, `.RepeatStaysOnItsPoint`, `.ReleaseWhileWaiting`.
+
 ---
 
 ## World Item Actor
@@ -355,7 +383,22 @@ for Blueprint; it runs where the flow executes, the server.
 
 ### The Prompt
 
-`UInteractionPromptWidget::ShowPromptForPoint(Point)` shows the point's first option and follows the point on screen:
+`UInteractionPromptWidget::ShowPromptForPoint(Point)` shows what the point offers the player and follows the point on
+screen. The lines (`BuildLines`, which the tests read) are the point's status line when it has one, then a row for each
+interact key it offers this player an option on: the key's label (`DefaultKeyText`, `AlternateKeyText`: E and G),
+"hold" for a hold option, and the option's text ("[E] hold  Pour from can (12 L)"). While the player's hold on the
+point runs, a bar under the rows shows its progress; the widget reads the owning pawn's interaction component in its
+own tick. A point that offers the player nothing still gets a prompt when it has a status line ("needs a tire pump").
+
+**The status line** is a line about the point's state above its options ("Fuel cap  ·  12 / 50 L"):
+`UInteractableComponent::SetStatusText`, not replicated, set by each machine that shows prompts from state it already
+has. `StatusModifier` tailors it to one interactor (`GetStatusTextFor`; a fuel cap adds "needs a fuel can" for
+somebody who carries none). What a point offers can depend on what the interactor carries, which the point is never
+told about, so each detection pass compares the current target's offer for the owner (its status line and each key's
+option) with the one last announced and fires `OnInteractableFound` again when it changed
+(`Interaction.Prompt.Lines`, `.StatusForInteractor`, `Interaction.Targeting.OfferChangeReannounces`).
+
+The prompt's place:
 each frame it projects the point's place, adds `ScreenOffset` (48 px up), and keeps the result `EdgePadding` (64 px)
 inside the viewport (`ClampToViewport`). When the place cannot be projected (it is behind the camera) or `bFollowPoint`
 is off, the prompt sits at `FallbackAnchor` (a fraction of the viewport; the character's controller sets 0.5, 0.7). A
@@ -433,7 +476,13 @@ within range measured from the owner's location to the point's place, it is enab
 interactor, and the owner does not refuse for itself (`ICGFInteractionSourceInterface::IsInteractionRefused`: a seated
 character interacts with nothing, and the server refuses a seated player's request whatever its client sent; the
 vehicle plan's P3b). An owner that refuses is also offered nothing: the detection pass clears its targets, so no
-prompt shows for what a request would be refused. Sight, the aim cone and the close reach are never in it (see "The
+prompt shows for what a request would be refused. Beside the predicate, a request has to be for an option the point
+offers that interactor (`ResolveOption`; "Two Keys, and Holds From a Key"): the server answers `Failed` to a type the
+point does not offer the player who asked, so a modified client cannot run an option its player was not shown. An
+option that takes a hold (`bRequiresHold` with a `HoldDuration` over 0) never runs at once: `TryInteractWithPoint`
+returns `Failed` for it on every machine, and the server answers `Failed` (and logs a warning) to a request for it,
+so only the channel the server times completes a hold, and a modified client cannot have a held second's effect
+without its second (`Interaction.Channeled.HoldIsHeld`). Sight, the aim cone and the close reach are never in it (see "The
 Sight Rule"). A point the server cannot
 resolve arrives as null and is answered `Failed`; a channeling client ends its channel on any answer whose point is
 null.

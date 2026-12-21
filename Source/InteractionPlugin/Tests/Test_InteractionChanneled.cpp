@@ -81,6 +81,68 @@ bool FInteractionChanneledServerCompletesTest::RunTest(const FString& Parameters
 	return true;
 }
 
+// A hold is held: an option that takes a hold runs through the channel the server times, never through the request that
+// runs at once, whoever sends it (a client's own request, or the server's and a host's own call).
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FInteractionChanneledHoldIsHeldTest,
+	"Interaction.Channeled.HoldIsHeld",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FInteractionChanneledHoldIsHeldTest::RunTest(const FString& Parameters)
+{
+	using namespace InteractionChanneledTestHelpers;
+	FWorldScope Scope(TEXT("InteractionHoldIsHeldTest"));
+	UWorld* World = Scope.World;
+	const FGameplayTag Use = CGFGameplayTags::Interaction_Type_Use;
+	const FGameplayTag Open = CGFGameplayTags::Interaction_Type_Open;
+
+	// A point 300 uu away: Use is a 1 s hold, Open says it is a hold and gives no time (so it runs at once).
+	AActor* Target = nullptr;
+	UInteractableComponent* Interactable = SpawnWith<UInteractableComponent>(World, FVector(300.0, 0.0, 0.0), false, Target);
+	FInteractionOption Hold;
+	Hold.InteractionType = Use;
+	Hold.bRequiresHold = true;
+	Hold.HoldDuration = 1.0f;
+	Interactable->InteractionOptions.Add(Hold);
+	FInteractionOption NoTime;
+	NoTime.InteractionType = Open;
+	NoTime.bRequiresHold = true;
+	NoTime.HoldDuration = 0.0f;
+	Interactable->InteractionOptions.Add(NoTime);
+	int32 Uses = 0;
+	int32 Opens = 0;
+	Interactable->InteractionHandler = [&Uses, &Opens, Use](AActor*, FGameplayTag Type) { ++(Type == Use ? Uses : Opens); return EInteractionResult::Success; };
+
+	AActor* ServerPlayer = nullptr;
+	UInteractionComponent* Server = SpawnWith<UInteractionComponent>(World, FVector::ZeroVector, false, ServerPlayer);
+
+	// What a client that skips the hold sends, ten times in a frame: nothing runs.
+	for (int32 Index = 0; Index < 10; ++Index)
+	{
+		TestTrue(TEXT("The request reached the server"), RequestOnServer(Server, Interactable, Use));
+	}
+	TestEqual(TEXT("A request that runs at once does not run a hold"), Uses, 0);
+	TestEqual(TEXT("and starts no channel"), State(Server), static_cast<int32>(EChanneledState::Idle));
+
+	// The server's own call (a host, a script) is refused the same way.
+	TestEqual(TEXT("The authority's own request for a hold is Failed"), static_cast<int32>(Server->TryInteractWithPoint(Interactable, Use)),
+		static_cast<int32>(EInteractionResult::Failed));
+	TestEqual(TEXT("and runs nothing"), Uses, 0);
+
+	// A hold with no time is no hold: it runs at once, as the key runs it.
+	TestTrue(TEXT("The request reached the server"), RequestOnServer(Server, Interactable, Open));
+	TestEqual(TEXT("A hold of no time runs at once"), Opens, 1);
+	TestEqual(TEXT("from the authority's own call too"), static_cast<int32>(Server->TryInteractWithPoint(Interactable, Open)), static_cast<int32>(EInteractionResult::Success));
+	TestEqual(TEXT("once more"), Opens, 2);
+
+	// The channel still completes the hold, once, after its time.
+	TestTrue(TEXT("The channel's start reached the server"), StartOnServer(Server, Interactable, Use, 1.0f));
+	Tick(Server, 0.5f);
+	TestEqual(TEXT("Half way nothing has run"), Uses, 0);
+	Tick(Server, 0.6f);
+	TestEqual(TEXT("The hold completes once"), Uses, 1);
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FInteractionChanneledRefusalsTest,
 	"Interaction.Channeled.Refusals",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)

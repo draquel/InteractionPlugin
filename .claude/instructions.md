@@ -86,6 +86,10 @@ InteractionPlugin/
   authoritative logic (open the door, roll the loot). `OnInteractionTriggered` fires alongside for Blueprint.
 - `OptionsModifier`: a native hook that edits the options per interactor; `NotifyOptionsChanged()` /
   `OnOptionsChanged` tell the current interactor to refresh its prompt.
+- Two interact keys: an option's `bAlternateKey` puts it on the second; `GetOptionForKey` / `ResolveOption` are the
+  one lookup of what a point offers an interactor, and every request (client and server) is refused for a type it
+  does not offer them. `PressInteract` / `ReleaseInteract` are the keys; a hold option with `bRepeatWhileHeld` starts
+  again while the key is down. `SetStatusText` and `StatusModifier` give the prompt a line about the point's state.
 
 ### AWorldItem + UWorldItemPoolSubsystem
 

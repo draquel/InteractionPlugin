@@ -124,6 +124,30 @@ namespace InteractionTestHelpers
 		Point->InteractionHandler = [&Calls](AActor*, FGameplayTag) { ++Calls; return EInteractionResult::Success; };
 	}
 
+	/**
+	 * One more option on Point.
+	 * @param HoldSeconds Over 0: a hold of that length
+	 * @return The option as added
+	 */
+	inline FInteractionOption AddOption(UInteractableComponent* Point, FGameplayTag Type, const TCHAR* Text, bool bAlternateKey = false,
+		float HoldSeconds = 0.0f, bool bRepeat = false)
+	{
+		FInteractionOption Option;
+		Option.InteractionType = Type;
+		Option.DisplayText = FText::FromString(Text);
+		Option.bAlternateKey = bAlternateKey;
+		Option.bRequiresHold = HoldSeconds > 0.0f;
+		Option.HoldDuration = HoldSeconds;
+		Option.bRepeatWhileHeld = bRepeat;
+		Point->InteractionOptions.Add(Option);
+		return Option;
+	}
+
+	inline int32 Int(EInteractionResult Result)
+	{
+		return static_cast<int32>(Result);
+	}
+
 	/** An event recorder listening to Source. */
 	inline UInteractionEventRecorder* Record(UInteractionComponent* Source)
 	{

@@ -11,6 +11,12 @@ void UInteractionEventRecorder::Listen(UInteractionComponent* Source)
 	Source->OnInteractableLost.AddDynamic(this, &UInteractionEventRecorder::HandleLost);
 	Source->OnInteractionCompleted.AddDynamic(this, &UInteractionEventRecorder::HandleCompleted);
 	Source->OnInteractionFailed.AddDynamic(this, &UInteractionEventRecorder::HandleFailed);
+	Source->OnInteractionStarted.AddDynamic(this, &UInteractionEventRecorder::HandleStarted);
+}
+
+void UInteractionEventRecorder::HandleStarted(const FInteractionContext& Context)
+{
+	++Started;
 }
 
 void UInteractionEventRecorder::HandleFound(UActorComponent* InteractionPoint)
@@ -35,4 +41,5 @@ void UInteractionEventRecorder::HandleCompleted(const FInteractionContext& Conte
 void UInteractionEventRecorder::HandleFailed(const FInteractionContext& Context, EInteractionResult Result)
 {
 	Failed.Add(Result);
+	FailedTypes.Add(Context.InteractionType);
 }
